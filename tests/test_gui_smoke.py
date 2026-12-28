@@ -65,6 +65,33 @@ def test_window_lists_installs_starts_and_uninstalls(tmp_path):
 
 
 @needs_broadway
+def test_window_closes_normally_without_running_apps(tmp_path):
+    with broadway() as env:
+        out = subprocess.run([sys.executable, str(HERE / "gui_keepalive_probe.py"), str(tmp_path / "d"), "idle"],
+                             env=env, capture_output=True, text=True, timeout=60)
+    report = json.loads(out.stdout.strip().splitlines()[-1])
+    assert report == {"closed": True, "rc": 0}, (report, out.stderr)
+
+
+@needs_broadway
+def test_window_hides_for_running_apps_and_quits_after_the_last(tmp_path):
+    with broadway() as env:
+        out = subprocess.run([sys.executable, str(HERE / "gui_keepalive_probe.py"), str(tmp_path / "d"), "busy"],
+                             env=env, capture_output=True, text=True, timeout=60)
+    report = json.loads(out.stdout.strip().splitlines()[-1])
+    assert report == {
+        "early_exit": [0, True],
+        "launch_failed": [0, True],
+        "running": 2,
+        "hidden": [False, True, 2],
+        "reactivated": [True, True],
+        "hidden_again": [False, True, 2],
+        "one_left": [1, False, True],
+        "rc": 0,
+    }, (report, out.stderr)
+
+
+@needs_broadway
 def test_window_follows_installs_and_removals_of_another_starter_process(tmp_path):
     bindir = tmp_path / "bin"
     bindir.mkdir()

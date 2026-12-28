@@ -30,6 +30,14 @@ def test_command_exposes_only_own_data_and_shared_read_only(tmp_path):
     assert cmd[-2:] == ["android-translation-layer", "x.apk"]
 
 
+def test_proxy_talks_to_notifications(tmp_path):
+    sb, _p = sandbox(tmp_path)
+    rules = sb._proxy_rules()
+    assert "--talk=org.freedesktop.Notifications" in rules
+    assert "--talk=org.freedesktop.portal.Desktop" in rules and "--talk=org.freedesktop.secrets" in rules
+    assert "--own=io.example.S" in rules
+
+
 def test_user_dirs(tmp_path):
     (tmp_path / "user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/Dl"\nXDG_MUSIC_DIR="$HOME/"\n'
                                              'XDG_VIDEOS_DIR="/media/v"\n')

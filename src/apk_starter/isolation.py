@@ -201,15 +201,20 @@ class Sandbox:
     def __exit__(self, *_exc) -> None:
         self.close()
 
+    def _proxy_rules(self) -> list[str]:
+        rules = ["--filter", f"--own={self.app_id}", f"--own=org.mpris.MediaPlayer2.{self.app_id}",
+                 "--talk=org.freedesktop.portal.Desktop", "--talk=org.freedesktop.secrets",
+                 "--talk=org.freedesktop.Notifications"]
+        flatpak_id = self.env.get("FLATPAK_ID", "")
+        if flatpak_id:
+            rules.append(f"--own={flatpak_id}")      # the app's notifications (Flatpak name, queued)
+        return rules
+
     def _start_proxy(self) -> None:
         bus = self.env.get("DBUS_SESSION_BUS_ADDRESS")
         if not bus or shutil.which(PROXY) is None:
             return
-        flatpak_id = self.env.get("FLATPAK_ID", "")
-        rules = ["--filter", f"--own={self.app_id}", f"--own=org.mpris.MediaPlayer2.{self.app_id}",
-                 "--talk=org.freedesktop.portal.Desktop", "--talk=org.freedesktop.secrets"]
-        if flatpak_id:
-            rules.append(f"--own={flatpak_id}")      # ATL's notifications (Flatpak name, queued)
+        rules = self._proxy_rules()
         r, w = os.pipe()
         try:
             self._proxy = subprocess.Popen([PROXY, f"--fd={w}", bus, str(self.bus), *rules], pass_fds=(w,),
