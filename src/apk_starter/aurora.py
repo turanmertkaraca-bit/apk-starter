@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import apksig
 from .apkinfo import ApkInfo, read_apk_info
-from .errors import StarterError
+from .errors import IncompleteDownload, StarterError
 from .i18n import _
 from .paths import Paths
 
@@ -21,10 +21,6 @@ API = "https://f-droid.org/api/v1/packages/" + PACKAGE
 APK_URL = "https://f-droid.org/repo/{package}_{code}.apk"
 MAX_SIZE = 100 << 20
 TIMEOUT = 60
-
-
-class IncompleteDownload(ConnectionError):
-    """The server closed the connection before the announced number of bytes arrived."""
 
 
 def _get(url: str, limit: int, sink) -> None:

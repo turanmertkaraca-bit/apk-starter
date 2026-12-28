@@ -1,4 +1,6 @@
 """Command line: start an APK, install/list/remove menu entries."""
+from __future__ import annotations
+
 import argparse
 import contextlib
 import dataclasses
@@ -8,8 +10,6 @@ import os
 import re
 import shutil
 import sys
-import tempfile
-import threading
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from datetime import datetime
 from pathlib import Path
@@ -17,7 +17,7 @@ from pathlib import Path
 from .apkinfo import APK_SUFFIXES, PACKAGE_RE, ApkInfo, is_apk_file, is_bundle, read_apk_info, read_icon
 from .errors import ApkError, NoMenuEntry, SignatureConflict, StarterError, UsageError, describe_error
 from .i18n import _
-from . import dexopt, diag, i18n, isolation, splits
+from . import dexopt, i18n
 from .launch import (DEFAULT_SIZE, build_command, build_env, cached_apk_info, parse_size, prepare_apk,
                      remember_size, remembered_size, sdk_for)
 from .paths import PROFILE_RE, Paths, apply_profile
@@ -27,6 +27,7 @@ from .run import (read_build_info, run_atl)
 VERSION = "0.9.7"
 COMPILE_GRACE_S = 20.0      # how long the end of the app waits for the full compile that runs in the background
 BACKGROUND_COMPILE_DELAY_S = 30.0   # leave the first seconds of an app to its own startup and first frames
+RELAY_ENV = "APK_STARTER_RELAY"   # isolation.RELAY_ENV: keep this module free of the isolation/network imports
 APP_ID = "io.github.Jimbambuli.ApkStarter"
 # A test build's menu entries and windows are its own (profile), so they do not replace those of stable.
 _PROFILE = os.environ.get("APK_STARTER_PROFILE", "")
@@ -42,6 +43,15 @@ RUN_REF = f"{APP_ID}//{_PROFILE}" if PROFILE_RE.fullmatch(_PROFILE) else APP_ID 
 MENU_ENTRIES = RUN_REF == APP_ID
 VALUE_OPTIONS = ("--sdk", "--size", "--uri", "--install", "--install-request", "--remove", "--uninstall-request", "--details")
 DISPLAY_VARS = ("WAYLAND_DISPLAY", "DISPLAY")
+
+
+def __getattr__(name):
+    if name in ("diag", "isolation", "splits"):
+        import importlib
+        module = importlib.import_module(f".{name}", __package__)
+        globals()[name] = module
+        return module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _scan(argv: list[str]) -> tuple[list[str], str | None, Path | None, int]:
@@ -140,6 +150,7 @@ def _install_splits(paths: Paths, pkg: str, parts: tuple[tuple[str, Path], ...])
 def rename_old_splits(paths: Paths, pkg: str) -> None:
     """Parts an older starter (up to 0.9.6) stored as <name>.apk get Android's name split_<name>.apk; the split name
     comes from each part's manifest. A part that cannot be read stays as it is (ATL reports it at the start)."""
+    from . import splits
     with package_lock(paths, pkg):
         for f in paths.installed_splits(pkg):
             try:
@@ -221,12 +232,17 @@ def _stderr(text: str) -> None:
 
 def prepare_installed(paths: Paths, env: Mapping[str, str], info: ApkInfo, report: Callable[[str], None],
                       warn: Callable[[str], None], flt: str = dexopt.FULL) -> None:
-    """Install dexopt: runtime, app code (FULL) and native libraries (in parallel). On failure the app still
-    works: ART compiles at the start and ATL unpacks, as before; the reason is reported."""
+    """Install dexopt: runtime, app code and native libraries (in parallel). Small apps get FULL; big APKs only
+    QUICK (verify + JIT): their FULL compile takes minutes and hundreds of MB of RAM/swap on the tablet (see
+    dexopt.background_full_allowed). On failure the app still works: ART compiles at the start and ATL unpacks;
+    the reason is reported."""
     try:
         dexopt.ensure_runtime(paths, env, report)
         report(_("Preparing {app} for this computer…").format(app=info.label))
-        _compile_and_unpack(paths, env, info.package, paths.apk(info.package), flt)
+        apk = paths.apk(info.package)
+        if flt == dexopt.FULL and not dexopt.background_full_allowed(str(apk)):
+            flt = dexopt.QUICK
+        _compile_and_unpack(paths, env, info.package, apk, flt)
     except (StarterError, OSError) as e:
         warn(_("{app} could not be prepared in advance: {reason}").format(app=info.label,
                                                                             reason=describe_error(e)))
@@ -235,6 +251,7 @@ def prepare_installed(paths: Paths, env: Mapping[str, str], info: ApkInfo, repor
 def _compile_and_unpack(paths: Paths, env: Mapping[str, str], pkg: str, apk: Path, flt: str,
                         is_urgent: bool = False) -> None:
     """dex2oat and unpacking the native libraries side by side (F181); raises the first failure."""
+    import threading
     failed: list[Exception] = []
     def natives() -> None:
         try:
@@ -262,6 +279,7 @@ def install_apk(paths: Paths, apk: Path, lang: str | None, env: Mapping[str, str
 def read_parts(paths: Paths, files: list[Path], lang: str | None, tmp: Path) -> tuple[ApkInfo, splits.SplitSet]:
     """The app of one APK, of a base with its configuration parts, or of a bundle (.apks/.xapk/.apkm/.apkx); only
     the parts for this computer (refused with IncompatibleError if there is no code for it)."""
+    from . import splits
     parts = splits.expand(files, tmp)
     if len(parts) == 1:
         info = read_apk_info(parts[0], lang)
@@ -276,6 +294,7 @@ def read_parts(paths: Paths, files: list[Path], lang: str | None, tmp: Path) -> 
 
 def parts_dir(paths: Paths) -> tempfile.TemporaryDirectory:
     """Where bundles are unpacked while installing (next to the cache, not in a small /tmp)."""
+    import tempfile
     paths.cache_home.mkdir(parents=True, exist_ok=True)
     return tempfile.TemporaryDirectory(prefix="apk-starter-", dir=paths.cache_home)
 
@@ -285,6 +304,7 @@ def install_files(paths: Paths, files: list[Path], lang: str | None, env: Mappin
                   label: str | None = None, flt: str = dexopt.FULL) -> ApkInfo:
     """Install an APK, a split APK (base and parts) or a bundle; `label` replaces the app's own name; `flt` is
     the compiler filter of the install (QUICK when the app is started right after: FULL then follows)."""
+    from . import splits
     with parts_dir(paths) as tmp:
         info, parts = read_parts(paths, files, lang, Path(tmp))
         if label:
@@ -503,7 +523,8 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     env = os.environ if env is None else env
-    if env.get(isolation.RELAY_ENV):                # in an app's sandbox: ATL's request goes to the Starter
+    if env.get(RELAY_ENV):                          # in an app's sandbox: ATL's request goes to the Starter
+        from . import isolation
         try:
             return isolation.relay(argv, env)
         except OSError as e:
@@ -618,6 +639,7 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
     if is_bundle(apk):
         # a bundle passed with launch options (--size, --debug, ...): inspect it through its parts, never as a raw
         # zip (read_apk_info rejects bundles); then install like any other package file and start the app
+        from . import splits
         try:
             with parts_dir(paths) as tmp:
                 info, _parts = read_parts(paths, [apk], lang, Path(tmp))
@@ -630,6 +652,7 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
     if apk != paths.apk(info.package):
         # no start without an install: a package file is installed the first time and again when it is another
         # version than the installed one; otherwise the installed app starts
+        from . import splits
         own = paths.apk(info.package)
         mine = cached_apk_info(paths, own, lang, read_apk_info) \
             if paths.meta(info.package).is_file() and own.is_file() else None
@@ -655,6 +678,7 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
         level = "debug-full" if mine.debug_full else "debug" if mine.debug else None
     debug_dir = None
     if level is not None:                           # a normal start writes no log
+        from . import diag
         debug_dir = into or diag.default_debug_dir(paths, info.package, started)
     apk_path = prepare_apk(paths, info)
     if apk_path == paths.apk(info.package):
@@ -678,21 +702,29 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
     if paths.meta(info.package).is_file():         # «last started» in the window
         with contextlib.suppress(OSError):
             paths.started(info.package).touch()
-    cancel_background = threading.Event()
-    background = threading.Thread(target=_compile_later, args=(paths, env, later),
-                                  kwargs={"cancel": cancel_background, "delay": BACKGROUND_COMPILE_DELAY_S},
-                                  daemon=True)
-    background.start()
+    cancel_background = background = None
+    if later:                                       # only start a thread (and import threading) when there is work
+        import threading
+        cancel_background = threading.Event()
+        background = threading.Thread(target=_compile_later, args=(paths, env, later),
+                                      kwargs={"cancel": cancel_background, "delay": BACKGROUND_COMPILE_DELAY_S},
+                                      daemon=True)
+        background.start()
     ended: dict = {}
     try:
         if debug_dir is not None:
             rc = diag.record_restarting(paths, cmd, child_env, debug_dir, info.package,
                                         shots=level == "debug-full")
-        elif isolation.enabled(env):               # a sandbox of its own, as Android's user ID per app
-            with isolation.Sandbox(paths, info.package, app_id, env) as sandbox:
-                rc = run_atl(sandbox.command(cmd, child_env), dict(env), None, {}, ended)
         else:
-            rc = run_atl(cmd, child_env, None, {}, ended)
+            isolated = False
+            if env.get("APK_STARTER_ISOLATION") == "1":
+                from . import isolation
+                if isolation.enabled(env):          # a sandbox of its own, as Android's user ID per app
+                    with isolation.Sandbox(paths, info.package, app_id, env) as sandbox:
+                        rc = run_atl(sandbox.command(cmd, child_env), dict(env), None, {}, ended)
+                    isolated = True
+            if not isolated:
+                rc = run_atl(cmd, child_env, None, {}, ended)
         _tell_crash(env, info.label, rc, ended.get("gpu_lost", False))
         return rc
     finally:
@@ -701,12 +733,13 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
                 diag.pack(paths, debug_dir, full=level == "debug-full")
             except StarterError as e:               # the folder stays
                 _stderr(str(e))
-        diag.prune(paths, info.package)
+            diag.prune(paths, info.package)
         # the Flatpak instance (and every process in it) ends with this one: a compile that is nearly done may
         # finish, a long one is given up (renamed into place only when done, tried again at the next start), so
         # that closing the last window always ends the Starter
-        cancel_background.set()
-        background.join(COMPILE_GRACE_S)
+        if background is not None:
+            cancel_background.set()
+            background.join(COMPILE_GRACE_S)
 
 
 def _prepare_start(paths: Paths, env: Mapping[str, str], pkg: str, apk: Path) -> list[str]:
@@ -716,6 +749,7 @@ def _prepare_start(paths: Paths, env: Mapping[str, str], pkg: str, apk: Path) ->
     never competing with the app the user just opened). The app being started comes first: every other compile
     is paused until this is done (dexopt.urgent), and what the start needs is only the runtime and this app."""
     location = str(apk)
+    dexopt.clean_stale_tmp(paths, env)
     with dexopt.urgent(paths, location):
         return _prepare_start_urgent(paths, env, pkg, apk, location)
 
@@ -732,7 +766,9 @@ def _prepare_start_urgent(paths: Paths, env: Mapping[str, str], pkg: str, apk: P
             _compile_and_unpack(paths, env, pkg, apk, dexopt.QUICK, is_urgent=True)
         except (StarterError, OSError):
             pass                # ART compiles it at the start and ATL unpacks, as before
-    return [] if flt == dexopt.FULL else [location]
+    if flt == dexopt.FULL or not dexopt.background_full_allowed(location):
+        return []
+    return [location]
 
 
 def prepare_all(paths: Paths, env: Mapping[str, str], report: Callable[[str], None],
@@ -863,12 +899,16 @@ def _compile_later(paths: Paths, env: Mapping[str, str], locations: list[str],
             if cancel.wait(delay):
                 return
         else:
+            import threading
             threading.Event().wait(delay)
-    for i, loc in enumerate(locations):
+    eligible = [loc for loc in locations if dexopt.background_full_allowed(loc)]
+    for i, loc in enumerate(eligible):
         if cancel is not None and cancel.is_set():
             return
         if Path(loc).parent == paths.apps_dir():    # an installed app: its row in the window
-            working({Path(l).stem: _("Preparing…") for l in locations[i:] if Path(l).parent == paths.apps_dir()})
+            working({Path(l).stem: _("Preparing…") for l in eligible[i:] if Path(l).parent == paths.apps_dir()})
+        if dexopt.app_filter(paths, loc) == dexopt.FULL:
+            continue
         try:
             dexopt.compile_app(paths, env, loc, dexopt.FULL, idle=True)
         except (StarterError, OSError):

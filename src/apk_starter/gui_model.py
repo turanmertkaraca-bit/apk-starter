@@ -45,7 +45,7 @@ def load_rows(paths: Paths) -> list[AppRow]:
                            data_size(paths, pkg), icon if icon.is_file() else None,
                            sdk if isinstance(sdk, int) and not isinstance(sdk, bool) else None,
                            _mtime(paths.apk(pkg)), _mtime(paths.started(pkg)),
-                           dexopt.app_filter(paths, str(paths.apk(pkg))) == dexopt.FULL))
+                           dexopt.app_filter(paths, str(paths.apk(pkg))) is not None))
     return sort_rows(rows, "name")
 
 
