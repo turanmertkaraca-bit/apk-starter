@@ -346,6 +346,8 @@ modules:
       - msgfmt --xml --template=data/io.github.Jimbambuli.ApkStarter.metainfo.xml.in -d po -o io.github.Jimbambuli.ApkStarter.metainfo.xml
       - install -Dm644 io.github.Jimbambuli.ApkStarter.desktop /app/share/applications/io.github.Jimbambuli.ApkStarter.desktop
       - install -Dm644 io.github.Jimbambuli.ApkStarter.metainfo.xml /app/share/metainfo/io.github.Jimbambuli.ApkStarter.metainfo.xml
+      # *.apks, *.xapk, *.apkm and *.apkx are the same Android package archive type as *.apk
+      - install -Dm644 data/io.github.Jimbambuli.ApkStarter.mime.xml /app/share/mime/packages/io.github.Jimbambuli.ApkStarter.xml
       # The GTK 4 part of the Breeze theme (data/themes/README), so that the desktop's gtk-theme-name=Breeze works here
       - mkdir -p /app/share/themes && cp -r data/themes/Breeze data/themes/Breeze-Dark /app/share/themes/
       - cp -r data/themes/Breeze/assets /app/share/themes/Breeze-Dark/assets

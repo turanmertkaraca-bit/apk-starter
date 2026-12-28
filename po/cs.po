@@ -44,12 +44,8 @@ msgstr ""
 "provozoval celý systém Android."
 
 #: data/io.github.Jimbambuli.ApkStarter.metainfo.xml.in:18
-msgid ""
-"Bring your own APK: open it, double-click it, or add it to the application "
-"menu."
-msgstr ""
-"Použijte vlastní APK: otevřete jej, poklepejte na něj nebo jej přidejte do "
-"nabídky aplikací."
+msgid "Bring your own APK, split APK or bundle (.apk, .apks, .xapk, .apkm, .apkx): open it, double-click it, or add it to the application menu."
+msgstr "Použijte vlastní APK, rozdělený APK nebo balíček (.apk, .apks, .xapk, .apkm, .apkx): otevřete jej, poklepejte na něj nebo jej přidejte do nabídky aplikací."
 
 #: data/io.github.Jimbambuli.ApkStarter.metainfo.xml.in:19
 msgid ""
@@ -116,8 +112,8 @@ msgstr "{file} je příliš velký ({size} B)"
 
 #: src/apk_starter/apkinfo.py:92
 #, python-brace-format
-msgid "split APK bundles (.apks/.xapk) are not supported yet: {file}"
-msgstr "dělené balíčky APK (.apks/.xapk) zatím nejsou podporovány: {file}"
+msgid "split APK bundles (.apks/.xapk/.apkm/.apkx) are not supported yet: {file}"
+msgstr "dělené balíčky APK (.apks/.xapk/.apkm/.apkx) zatím nejsou podporovány: {file}"
 
 #: src/apk_starter/apkinfo.py:98 src/apk_starter/apkinfo.py:127
 #: src/apk_starter/splits.py:82 src/apk_starter/splits.py:89
@@ -342,10 +338,10 @@ msgstr "s --remove/--remove-all: smaže i data aplikace"
 #: src/apk_starter/cli.py:435
 msgid ""
 "install the APK and add a menu entry; a split APK: the base and its parts, "
-"or one .apks/.xapk file"
+"or one .apks/.xapk/.apkm/.apkx file"
 msgstr ""
 "nainstalovat APK a přidat položku nabídky; rozdělený APK: základ a jeho "
-"části, nebo jeden soubor .apks/.xapk"
+"části, nebo jeden soubor .apks/.xapk/.apkm/.apkx"
 
 #: src/apk_starter/cli.py:442
 msgid "download Aurora Store from F-Droid, check its signature and install it"
@@ -1235,9 +1231,9 @@ msgstr "{arch} (obsahuje také {other})"
 #, python-brace-format
 msgid ""
 "{app} needs additional parts (split APKs) that are missing. Install the "
-"complete app (.apks, .xapk, .apkm or all split files together)."
+"complete app (.apks, .xapk, .apkm, .apkx or all split files together)."
 msgstr ""
-"{app} potřebuje další části (split APK), které chybí. Nainstalujte kompletní aplikaci (.apks, .xapk, .apkm nebo všechny soubory split společně)."
+"{app} potřebuje další části (split APK), které chybí. Nainstalujte kompletní aplikaci (.apks, .xapk, .apkm, .apkx nebo všechny soubory split společně)."
 
 #: src/apk_starter/splits.py:180
 #, python-brace-format
@@ -1261,6 +1257,10 @@ msgid ""
 "{app} contains program code only for ARM processors and does not run on this "
 "computer."
 msgstr "{app} obsahuje kód jen pro procesory ARM a na tomto počítači nepoběží."
+
+#: src/apk_starter/package_installer.py:1
+msgid "No menu entry was created. Add it to start the app from the app grid."
+msgstr "Nebyla vytvořena položka nabídky. Přidejte ji, abyste aplikaci mohli spustit z mřížky aplikací."
 
 #~ msgid "Options"
 #~ msgstr "Možnosti"

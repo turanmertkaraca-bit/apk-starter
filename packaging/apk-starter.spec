@@ -87,3 +87,4 @@ packaging/install-extras.sh %{buildroot}
 %{_datadir}/applications/io.github.Jimbambuli.ApkStarter.desktop
 %{_datadir}/icons/hicolor/scalable/apps/io.github.Jimbambuli.ApkStarter.svg
 %{_datadir}/metainfo/io.github.Jimbambuli.ApkStarter.metainfo.xml
+%{_datadir}/mime/packages/io.github.Jimbambuli.ApkStarter.xml

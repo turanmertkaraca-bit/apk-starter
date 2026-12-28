@@ -33,8 +33,10 @@ your user account; the Flatpak is the recommended way. Details and limits: [docs
 ## First steps
 
 1. Open **APK Starter** from the application menu.
-2. Install an APK: click **+**, drop the file onto the window, or double-click it in the file manager. The app starts
-   in its own window and gets a menu entry.
+2. Install a package: click **+**, drop the file onto the window, or double-click an `.apk`, `.apks`, `.xapk`,
+   `.apkm` or `.apkx` file in the file manager. Package Installer shows the app and asks **Install**; afterwards it
+   offers **Start** and the app also gets its own menu entry and app grid icon. Installed apps start from there like
+   normal programs.
 3. Optional: **+ → Get apps (Aurora Store)** installs the Aurora Store to find apps; **+ → Set up microG** adds
    Google services for apps that need them. Both are downloaded from their official sources, not shipped.
 4. Remove apps with **Uninstall** in the window. Before uninstalling APK Starter run `apk-starter --remove-all`.

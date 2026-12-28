@@ -45,12 +45,8 @@ msgstr ""
 "uruchamiać pełny system Android."
 
 #: data/io.github.Jimbambuli.ApkStarter.metainfo.xml.in:18
-msgid ""
-"Bring your own APK: open it, double-click it, or add it to the application "
-"menu."
-msgstr ""
-"Użyj własnego pliku APK: otwórz go, kliknij go dwukrotnie lub dodaj do menu "
-"aplikacji."
+msgid "Bring your own APK, split APK or bundle (.apk, .apks, .xapk, .apkm, .apkx): open it, double-click it, or add it to the application menu."
+msgstr "Użyj własnego pliku APK, dzielonego APK lub pakietu (.apk, .apks, .xapk, .apkm, .apkx): otwórz go, kliknij go dwukrotnie lub dodaj do menu aplikacji."
 
 #: data/io.github.Jimbambuli.ApkStarter.metainfo.xml.in:19
 msgid ""
@@ -117,8 +113,8 @@ msgstr "{file} jest za duży ({size} B)"
 
 #: src/apk_starter/apkinfo.py:92
 #, python-brace-format
-msgid "split APK bundles (.apks/.xapk) are not supported yet: {file}"
-msgstr "dzielone pakiety APK (.apks/.xapk) nie są jeszcze obsługiwane: {file}"
+msgid "split APK bundles (.apks/.xapk/.apkm/.apkx) are not supported yet: {file}"
+msgstr "dzielone pakiety APK (.apks/.xapk/.apkm/.apkx) nie są jeszcze obsługiwane: {file}"
 
 #: src/apk_starter/apkinfo.py:98 src/apk_starter/apkinfo.py:127
 #: src/apk_starter/splits.py:82 src/apk_starter/splits.py:89
@@ -345,10 +341,10 @@ msgstr "z --remove/--remove-all: usuwa także dane aplikacji"
 #: src/apk_starter/cli.py:435
 msgid ""
 "install the APK and add a menu entry; a split APK: the base and its parts, "
-"or one .apks/.xapk file"
+"or one .apks/.xapk/.apkm/.apkx file"
 msgstr ""
 "zainstaluj APK i dodaj pozycję menu; dzielony APK: baza i jej części albo "
-"jeden plik .apks/.xapk"
+"jeden plik .apks/.xapk/.apkm/.apkx"
 
 #: src/apk_starter/cli.py:442
 msgid "download Aurora Store from F-Droid, check its signature and install it"
@@ -1243,9 +1239,9 @@ msgstr "{arch} (zawiera także {other})"
 #, python-brace-format
 msgid ""
 "{app} needs additional parts (split APKs) that are missing. Install the "
-"complete app (.apks, .xapk, .apkm or all split files together)."
+"complete app (.apks, .xapk, .apkm, .apkx or all split files together)."
 msgstr ""
-"{app} potrzebuje dodatkowych części (split APK), których brakuje. Zainstaluj kompletną aplikację (.apks, .xapk, .apkm lub wszystkie pliki split razem)."
+"{app} potrzebuje dodatkowych części (split APK), których brakuje. Zainstaluj kompletną aplikację (.apks, .xapk, .apkm, .apkx lub wszystkie pliki split razem)."
 
 #: src/apk_starter/splits.py:180
 #, python-brace-format
@@ -1271,6 +1267,10 @@ msgid ""
 "computer."
 msgstr ""
 "{app} zawiera kod tylko dla procesorów ARM i nie działa na tym komputerze."
+
+#: src/apk_starter/package_installer.py:1
+msgid "No menu entry was created. Add it to start the app from the app grid."
+msgstr "Nie utworzono wpisu w menu. Dodaj go, aby uruchomić aplikację z siatki aplikacji."
 
 #~ msgid "Options"
 #~ msgstr "Opcje"

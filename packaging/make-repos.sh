@@ -50,7 +50,7 @@ for f in "$assets"/*.fc[0-9]*.x86_64.rpm "$assets"/*.opensuse-tumbleweed.x86_64.
   if [ "${BUMP:-}" = 1 ]; then
     v=$(rpm -qp --qf '%{VERSION}' "$f"); r=$(rpm -qp --qf '%{RELEASE}' "$f"); nv=$(bump "$v")
     mkdir -p "$w/rpm/tree" "$w/rpm/SPECS"; (cd "$w/rpm/tree" && rpm2cpio "$f" | cpio -idm 2>/dev/null)
-    printf 'Name: apk-starter\nVersion: %s\nRelease: %s\nSummary: test repack\nLicense: GPL-3.0-or-later\nAutoReqProv: no\n%%description\nrepack\n%%install\ncp -a %s/. %%{buildroot}\n%%files\n/usr/lib/apk-starter\n/usr/bin/apk-starter\n/usr/share/applications/*\n/usr/share/icons/hicolor/scalable/apps/*\n/usr/share/metainfo/*\n/usr/share/licenses/apk-starter\n' \
+    printf 'Name: apk-starter\nVersion: %s\nRelease: %s\nSummary: test repack\nLicense: GPL-3.0-or-later\nAutoReqProv: no\n%%description\nrepack\n%%install\ncp -a %s/. %%{buildroot}\n%%files\n/usr/lib/apk-starter\n/usr/bin/apk-starter\n/usr/share/applications/*\n/usr/share/icons/hicolor/scalable/apps/*\n/usr/share/metainfo/*\n/usr/share/mime/packages/*\n/usr/share/licenses/apk-starter\n' \
       "$nv" "$r" "$w/rpm/tree" > "$w/rpm/SPECS/a.spec"
     rpmbuild -bb --define "_topdir $w/rpm" --define '_binary_payload w19.zstdio' "$w/rpm/SPECS/a.spec" >/dev/null
     cp "$w"/rpm/RPMS/*/*.rpm "$site/rpm/$dir/"; rm -rf "$w/rpm"

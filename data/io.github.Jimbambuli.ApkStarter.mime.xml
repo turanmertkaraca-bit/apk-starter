@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/vnd.android.package-archive">
+    <glob pattern="*.apks"/>
+    <glob pattern="*.xapk"/>
+    <glob pattern="*.apkm"/>
+    <glob pattern="*.apkx"/>
+  </mime-type>
+</mime-info>

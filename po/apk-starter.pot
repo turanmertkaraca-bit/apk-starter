@@ -41,9 +41,7 @@ msgid ""
 msgstr ""
 
 #: data/io.github.Jimbambuli.ApkStarter.metainfo.xml.in:18
-msgid ""
-"Bring your own APK: open it, double-click it, or add it to the application "
-"menu."
+msgid "Bring your own APK, split APK or bundle (.apk, .apks, .xapk, .apkm, .apkx): open it, double-click it, or add it to the application menu."
 msgstr ""
 
 #: data/io.github.Jimbambuli.ApkStarter.metainfo.xml.in:19
@@ -98,7 +96,7 @@ msgstr ""
 
 #: src/apk_starter/apkinfo.py:92
 #, python-brace-format
-msgid "split APK bundles (.apks/.xapk) are not supported yet: {file}"
+msgid "split APK bundles (.apks/.xapk/.apkm/.apkx) are not supported yet: {file}"
 msgstr ""
 
 #: src/apk_starter/apkinfo.py:98 src/apk_starter/apkinfo.py:127
@@ -304,7 +302,7 @@ msgstr ""
 #: src/apk_starter/cli.py:435
 msgid ""
 "install the APK and add a menu entry; a split APK: the base and its parts, "
-"or one .apks/.xapk file"
+"or one .apks/.xapk/.apkm/.apkx file"
 msgstr ""
 
 #: src/apk_starter/cli.py:442
@@ -1168,7 +1166,7 @@ msgstr ""
 #, python-brace-format
 msgid ""
 "{app} needs additional parts (split APKs) that are missing. Install the "
-"complete app (.apks, .xapk, .apkm or all split files together)."
+"complete app (.apks, .xapk, .apkm, .apkx or all split files together)."
 msgstr ""
 
 #: src/apk_starter/splits.py:180
@@ -1190,4 +1188,8 @@ msgstr ""
 msgid ""
 "{app} contains program code only for ARM processors and does not run on this "
 "computer."
+msgstr ""
+
+#: src/apk_starter/package_installer.py:1
+msgid "No menu entry was created. Add it to start the app from the app grid."
 msgstr ""

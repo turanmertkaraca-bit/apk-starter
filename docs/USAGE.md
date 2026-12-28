@@ -29,26 +29,37 @@ The same is available on the command line:
 
 ```
 apk-starter                          # open the window
-apk-starter @@ app.apk @@            # start an app (@@ lets Flatpak pass the file into the sandbox)
+apk-starter @@ app.apk @@            # open Package Installer for a .apk/.apks/.xapk/.apkm/.apkx file (@@ lets Flatpak pass the file into the sandbox)
+apk-starter PACKAGE                  # start an installed app
 apk-starter --install @@ app.apk @@  # add it to the application menu (the Flatpak asks via the desktop portal; the AppImage and native builds write the entry without asking)
 apk-starter --install @@ base.apk @@ @@ split_config.x86_64.apk @@ ...  # a split APK: the base and its parts
-apk-starter --install @@ app.apks @@ # a bundle (.apks/.xapk); parts for ARM only are left out
+apk-starter --install @@ app.apks @@ # a bundle (.apks/.xapk/.apkm/.apkx); parts for ARM only are left out
 apk-starter --setup-aurora           # download Aurora Store from F-Droid, check its signature, install it
 apk-starter --list                   # installed apps
 apk-starter --remove PACKAGE [--purge]
 apk-starter --remove-all [--purge]   # remove every installed app and its menu entry
 apk-starter --setup-microg           # download microG from its repository, check it, install it
-apk-starter --debug @@ app.apk @@    # record the app for atl-doctor, --debug=DIR for a folder
+apk-starter --debug @@ app.apk @@    # install if needed and start with recording for atl-doctor, --debug=DIR for a folder
 apk-starter --debug-full @@ app.apk @@  # likewise, the archive keeps everything in plain text (do not pass it on)
-apk-starter --sdk N @@ app.apk @@    # override the SDK level passed to ATL
-apk-starter --size WxH @@ app.apk @@ # window size (remembered per app)
+apk-starter --sdk N @@ app.apk @@    # install if needed and start, override the SDK level passed to ATL
+apk-starter --size WxH @@ app.apk @@ # install if needed and start with this window size (remembered per app)
 apk-starter --uri URI PACKAGE        # open a link in the app (in the running app, if it runs)
-apk-starter @@ app.apk @@ -- ARGS    # everything after the APK is passed on to ATL
+apk-starter @@ app.apk @@ -- ARGS    # install if needed and start; everything after the APK is passed on to ATL
 apk-starter --version
 ```
 
-Exit codes: 0 ok, 1 error (e.g. cannot write), 2 wrong usage, 3 APK not readable, 7 the app has native code only
-for other processors (e.g. ARM); if the app is ended by a signal, 128+N.
+Opening a package file (a double-click in the file manager, or `apk-starter FILE` without launch options) shows
+**Package Installer**: icon, name, version, package and source, with **Install** / **Update** and **Cancel**. It
+accepts `.apk`, `.apks`, `.xapk`, `.apkm` and `.apkx`; parts only for other processors are left out. After installing
+it shows the app, warnings and **Start** / **Close**; Start launches through the desktop's DynamicLauncher portal, so
+the app gets its own top-level window and menu/app grid entry (`~/.local/share/applications/`). Without a display the same
+install runs non-interactively and prints its status on stderr. With launch options (`--debug`, `--size`, `--sdk`,
+`--uri`, or arguments after the file) an APK is installed when needed and started directly instead.
+
+Exit codes: 0 ok/installed, 1 error (e.g. cannot write), 2 wrong usage, 3 APK not readable (plain CLI/`--install`)
+or install cancelled by the user (Package Installer / app store request), 4 not a valid package (Package Installer /
+app store request), 5 update signed by another certificate (Package Installer / app store request), 7 the app has
+native code only for other processors (e.g. ARM); if the app is ended by a signal, 128+N.
 
 ### Mouse as touch
 
@@ -123,7 +134,8 @@ your IP address and so learns where you are. Networks whose name ends in `_nomap
 location (portal) does not reach microG.
 
 Without the alias use `flatpak run --file-forwarding io.github.Jimbambuli.ApkStarter …` instead of `apk-starter`.
-Double-clicking an APK in the file manager and starting an installed app from the menu work without any command.
+Double-clicking a `.apk`, `.apks`, `.xapk`, `.apkm` or `.apkx` file in the file manager and starting an installed app
+from the menu/app grid work without any command.
 
 Data lives under `~/.var/app/io.github.Jimbambuli.ApkStarter/data/`: `apps/` (installed APKs), `data/<package>/`
 (app data), `logs/` (the archives of Debug).
@@ -155,9 +167,9 @@ atl-doctor report -f html -o report.html org.example.app-20261102-101010.tar.gz 
 
 Like Android, installing compiles an app for your processor (shown as «Preparing …»), so its first start is as
 fast as later ones; the Android runtime itself is prepared once and again after an update of APK Starter. Opening
-an APK file (for example with a double click) installs it the first time and again when it is another version; otherwise the installed app starts. The
-compiled code lives in `~/.var/app/io.github.Jimbambuli.ApkStarter/cache/art/`; deleting it is safe, it is made
-again.
+a package file (for example with a double click) shows Package Installer, which asks before installing or updating
+and then offers Start; it does not auto-start the app. The compiled code lives in
+`~/.var/app/io.github.Jimbambuli.ApkStarter/cache/art/`; deleting it is safe, it is made again.
 
 Uninstalling: run `apk-starter --remove-all` before `flatpak uninstall io.github.Jimbambuli.ApkStarter`.
 `flatpak uninstall` does not remove the menu entries of the installed apps; desktops hide them once APK Starter is

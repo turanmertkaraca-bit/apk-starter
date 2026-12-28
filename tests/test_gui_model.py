@@ -121,7 +121,9 @@ def test_group_parts_puts_the_parts_of_an_app_together(tmp_path):
     junk.write_bytes(b"x")
     bundle = tmp_path / "c.xapk"
     bundle.write_bytes(b"x")
-    assert group_parts([a, b, a2, junk, bundle]) == [[a, a2], [b], [junk], [bundle]]
+    bundle2 = tmp_path / "d.apkx"
+    bundle2.write_bytes(b"x")
+    assert group_parts([a, b, a2, junk, bundle, bundle2]) == [[a, a2], [b], [junk], [bundle], [bundle2]]
 
 
 def test_component_lines_from_build_info_and_without():

@@ -43,10 +43,8 @@ msgstr ""
 "Linux 库的调用，而无需运行完整的 Android 系统。"
 
 #: data/io.github.Jimbambuli.ApkStarter.metainfo.xml.in:18
-msgid ""
-"Bring your own APK: open it, double-click it, or add it to the application "
-"menu."
-msgstr "自备 APK：打开它、双击它，或将其添加到应用程序菜单。"
+msgid "Bring your own APK, split APK or bundle (.apk, .apks, .xapk, .apkm, .apkx): open it, double-click it, or add it to the application menu."
+msgstr "自备 APK、拆分 APK 或捆绑包（.apk、.apks、.xapk、.apkm、.apkx）：打开它、双击它，或将其添加到应用程序菜单。"
 
 #: data/io.github.Jimbambuli.ApkStarter.metainfo.xml.in:19
 msgid ""
@@ -108,8 +106,8 @@ msgstr "{file} 过大（{size} 字节）"
 
 #: src/apk_starter/apkinfo.py:92
 #, python-brace-format
-msgid "split APK bundles (.apks/.xapk) are not supported yet: {file}"
-msgstr "尚不支持拆分 APK 包（.apks/.xapk）：{file}"
+msgid "split APK bundles (.apks/.xapk/.apkm/.apkx) are not supported yet: {file}"
+msgstr "尚不支持拆分 APK 包（.apks/.xapk/.apkm/.apkx）：{file}"
 
 #: src/apk_starter/apkinfo.py:98 src/apk_starter/apkinfo.py:127
 #: src/apk_starter/splits.py:82 src/apk_starter/splits.py:89
@@ -327,9 +325,9 @@ msgstr "与 --remove/--remove-all 一起使用：同时删除应用数据"
 #: src/apk_starter/cli.py:435
 msgid ""
 "install the APK and add a menu entry; a split APK: the base and its parts, "
-"or one .apks/.xapk file"
+"or one .apks/.xapk/.apkm/.apkx file"
 msgstr ""
-"安装 APK 并添加菜单项；拆分 APK：基础包及其部分，或一个 .apks/.xapk 文件"
+"安装 APK 并添加菜单项；拆分 APK：基础包及其部分，或一个 .apks/.xapk/.apkm/.apkx 文件"
 
 #: src/apk_starter/cli.py:442
 msgid "download Aurora Store from F-Droid, check its signature and install it"
@@ -1199,9 +1197,9 @@ msgstr "{arch}（还包含 {other}）"
 #, python-brace-format
 msgid ""
 "{app} needs additional parts (split APKs) that are missing. Install the "
-"complete app (.apks, .xapk, .apkm or all split files together)."
+"complete app (.apks, .xapk, .apkm, .apkx or all split files together)."
 msgstr ""
-"{app} 需要额外的部分(拆分 APK),但这些部分缺失。请安装完整的应用(.apks、.xapk、.apkm,或同时提供所有拆分文件)。"
+"{app} 需要额外的部分(拆分 APK),但这些部分缺失。请安装完整的应用(.apks、.xapk、.apkm、.apkx,或同时提供所有拆分文件)。"
 
 #: src/apk_starter/splits.py:180
 #, python-brace-format
@@ -1223,6 +1221,10 @@ msgid ""
 "{app} contains program code only for ARM processors and does not run on this "
 "computer."
 msgstr "{app} 只包含适用于 ARM 处理器的代码，无法在这台电脑上运行。"
+
+#: src/apk_starter/package_installer.py:1
+msgid "No menu entry was created. Add it to start the app from the app grid."
+msgstr "未创建菜单项。请添加它以便从应用网格启动应用。"
 
 #~ msgid "Options"
 #~ msgstr "选项"

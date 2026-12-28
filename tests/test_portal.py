@@ -35,7 +35,22 @@ def test_request_path():
 
 
 def test_no_session_bus_is_portal_unavailable(monkeypatch):
-    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+    from apk_starter import portal
+
+    class _GLib:
+        class Error(Exception):
+            def __init__(self, message):
+                self.message = message
+
+    class _Gio:
+        class BusType:
+            SESSION = 0
+
+        @staticmethod
+        def bus_get_sync(*_args):
+            raise _GLib.Error("Could not connect: No such file or directory")
+
+    monkeypatch.setattr(portal, "_gi", lambda: (_Gio, _GLib))
     with pytest.raises(PortalUnavailable):
         install_launcher("org.x.y", "Demo", b"")
 
@@ -172,6 +187,119 @@ def test_share_mime_types_leave_out_unregistered_media_types():
     from apk_starter.portal import share_mime_types
     assert share_mime_types(("binary/octet-stream", "application/octet-stream", "x-content/foo")) == [
         "application/octet-stream", "x-content/foo"]
+
+
+def _fake_launcher_portal(monkeypatch, response, results, calls):
+    """Fake Gio/GLib pieces for install_launcher/launch_launcher without a bus."""
+    from apk_starter import portal
+
+    class _BytesIcon:
+        def __init__(self, data):
+            self.data = data
+
+        @staticmethod
+        def new(data):
+            return _BytesIcon(data)
+
+        def serialize(self):
+            return self.data
+
+    class Gio:
+        BytesIcon = _BytesIcon
+
+    class _Variant:
+        def __init__(self, signature, value):
+            self.signature, self.value = signature, value
+
+    class _Bytes:
+        def __init__(self, data):
+            self.data = data
+
+        @staticmethod
+        def new(data):
+            return _Bytes(data)
+
+    class GLib:
+        Bytes = _Bytes
+        Variant = _Variant
+
+    def request(conn, Gio_, GLib_, iface, method, prepare):
+        return response, results
+
+    def call(conn, Gio_, GLib_, iface, method, params):
+        calls.append((iface, method, params.signature, params.value))
+
+    monkeypatch.setattr(portal, "_gi", lambda: (Gio, GLib))
+    monkeypatch.setattr(portal, "_connect", lambda Gio_, GLib_: object())
+    monkeypatch.setattr(portal, "_request", request)
+    monkeypatch.setattr(portal, "_call", call)
+
+
+def test_install_launcher_cancel_is_launcher_cancelled(monkeypatch):
+    from apk_starter import portal
+    calls = []
+    _fake_launcher_portal(monkeypatch, 1, {}, calls)
+    with pytest.raises(portal.LauncherCancelled):
+        portal.install_launcher("org.x.y", "Demo", b"icon")
+    assert calls == []
+
+
+def test_install_launcher_portal_error_is_not_cancelled(monkeypatch):
+    from apk_starter import portal
+    from apk_starter.errors import StarterError
+    calls = []
+    _fake_launcher_portal(monkeypatch, 2, {"error": "cannot write the desktop file"}, calls)
+    with pytest.raises(StarterError, match="cannot write the desktop file") as e:
+        portal.install_launcher("org.x.y", "Demo", b"icon")
+    assert not isinstance(e.value, portal.LauncherCancelled)
+    assert calls == []
+
+
+def test_install_launcher_missing_token_is_an_error(monkeypatch):
+    from apk_starter import portal
+    from apk_starter.errors import StarterError
+    calls = []
+    _fake_launcher_portal(monkeypatch, 0, {}, calls)
+    with pytest.raises(StarterError, match="no token"):
+        portal.install_launcher("org.x.y", "Demo", b"icon")
+    assert calls == []
+
+
+def test_install_launcher_calls_install_with_desktop_file_id(monkeypatch):
+    from apk_starter import portal
+    calls = []
+    _fake_launcher_portal(monkeypatch, 0, {"token": "tok"}, calls)
+    portal.install_launcher("org.x.y", "Demo", b"icon", mime_types=["x-scheme-handler/demo"])
+    assert len(calls) == 1
+    iface, method, _sig, value = calls[0]
+    assert iface == "org.freedesktop.portal.DynamicLauncher" and method == "Install"
+    assert value[0] == "tok"
+    assert value[1] == desktop_file_id("org.x.y") == "io.github.Jimbambuli.ApkStarter.org.x.y.desktop"
+    assert "Name=Demo\n" in value[2] and "MimeType=x-scheme-handler/demo;\n" in value[2]
+
+
+def test_launch_launcher_uses_dynamic_launcher_portal(monkeypatch):
+    from apk_starter import portal
+    monkeypatch.delenv("APK_STARTER_MENU_DIR", raising=False)
+    calls = []
+    _fake_launcher_portal(monkeypatch, 0, {}, calls)
+    portal.launch_launcher("org.a.b")
+    assert calls == [("org.freedesktop.portal.DynamicLauncher", "Launch", "(sa{sv})",
+                      ("io.github.Jimbambuli.ApkStarter.org.a.b.desktop", {}))]
+
+
+def test_launch_launcher_native_spawns_the_starter_detached(monkeypatch, tmp_path):
+    from apk_starter import portal
+    monkeypatch.setenv("APK_STARTER_MENU_DIR", str(tmp_path / "applications"))
+    monkeypatch.setenv("APK_STARTER_PREFIX", "/opt/apk-starter")
+    monkeypatch.setenv("APK_STARTER_PROGRAM", str(tmp_path / "APK Starter.AppImage"))
+    started = []
+    monkeypatch.setattr(portal.subprocess, "Popen", lambda argv, **kw: started.append((argv, kw)))
+    monkeypatch.setattr(portal, "_gi", lambda: pytest.fail("portal asked in native mode"))
+    portal.launch_launcher("org.a.b")
+    assert started == [([str(tmp_path / "APK Starter.AppImage"), "org.a.b"],
+                        {"stdin": portal.subprocess.DEVNULL, "stdout": portal.subprocess.DEVNULL,
+                         "stderr": portal.subprocess.DEVNULL, "start_new_session": True})]
 
 
 def test_uninstall_missing_entry_is_no_error_in_any_language(monkeypatch):

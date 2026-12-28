@@ -11,6 +11,7 @@ XML = """<node><interface name="org.freedesktop.portal.DynamicLauncher">
 <method name="Install"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/>
 <arg type="a{sv}" direction="in"/></method>
 <method name="GetDesktopEntry"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
+<method name="Launch"><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/></method>
 </interface>
 </node>"""
 ENTRIES = {"io.github.Jimbambuli.ApkStarter.org.x.y.desktop": "[Desktop Entry]\nName=Demo\n"}

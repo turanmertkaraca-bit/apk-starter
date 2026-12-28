@@ -1,6 +1,7 @@
 """Split APKs: a base APK and its configuration parts (ABI, screen density, language), given as several files or
-as one bundle (.apks from bundletool / SAI, .xapk from APKPure). ATL loads the base first and the parts after it
-(class path and resources), like Android's LoadedApk with splitSourceDirs."""
+as one bundle (.apks from bundletool / SAI, .xapk from APKPure, .apkm from APKMirror, .apkx from APKPure).
+ATL loads the base first and the parts after it (class path and resources), like Android's LoadedApk with
+splitSourceDirs."""
 import os
 import platform
 import re
@@ -9,12 +10,12 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from .apkinfo import MAX_MANIFEST, MAX_PACKAGE, PACKAGE_RE
+from .apkinfo import BUNDLE_SUFFIXES, MAX_MANIFEST, MAX_PACKAGE, PACKAGE_RE
 from .axml import ManifestInfo, parse_manifest
 from .errors import ApkError
 from .i18n import _
 
-BUNDLES = (".apks", ".xapk", ".apkm")
+BUNDLES = BUNDLE_SUFFIXES
 SPLIT_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,100}")
 # Play's ABI parts are named after the ABI with "_" for "-" (config.arm64_v8a)
 ABI_SPLITS = {"config.armeabi": "armeabi", "config.armeabi_v7a": "armeabi-v7a", "config.arm64_v8a": "arm64-v8a",
@@ -187,7 +188,7 @@ def select(s: SplitSet, label: str) -> SplitSet:
         have = {t for _n, p in s.splits for t in read_manifest(p)[0].split_types}
         if not s.splits or not set(base.required_split_types) <= have:
             raise IncompatibleError(_("{app} needs additional parts (split APKs) that are missing. Install the "
-                                      "complete app (.apks, .xapk, .apkm or all split files together).")
+                                      "complete app (.apks, .xapk, .apkm, .apkx or all split files together).")
                                     .format(app=label))
     native = abis(s)
     abi = primary_abi(native)

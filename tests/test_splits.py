@@ -61,7 +61,7 @@ def test_app_without_native_code_needs_no_abi(tmp_path):
     assert splits.select(s, "Demo") == s
 
 
-@pytest.mark.parametrize("suffix", [".apks", ".xapk"])
+@pytest.mark.parametrize("suffix", [".apks", ".xapk", ".apkm", ".apkx"])
 def test_bundles_are_unpacked(tmp_path, suffix):
     src = tmp_path / "src"
     src.mkdir()

@@ -325,6 +325,9 @@ def install_starter(repo: Path, sp: Path, prefix: str, jdk: str, env: dict) -> N
         out = sp / "share" / dest
         out.parent.mkdir(parents=True, exist_ok=True)
         run(["msgfmt", kind, f"--template={repo / 'data' / f'{app}.{src}'}", "-d", repo / "po", "-o", out], env)
+    mime = sp / "share/mime/packages" / f"{app}.xml"
+    mime.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(repo / "data" / f"{app}.mime.xml", mime)
     # not in a Flatpak: the desktop has neither the command in PATH nor the icon in its theme
     entry = sp / f"share/applications/{app}.desktop"
     real_icon = f"{prefix}/share/icons/hicolor/scalable/apps/{app}.svg"

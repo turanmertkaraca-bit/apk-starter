@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from datetime import datetime
 from pathlib import Path
 
-from .apkinfo import PACKAGE_RE, ApkInfo, read_apk_info, read_icon
+from .apkinfo import APK_SUFFIXES, PACKAGE_RE, ApkInfo, is_apk_file, is_bundle, read_apk_info, read_icon
 from .errors import ApkError, NoMenuEntry, SignatureConflict, StarterError, UsageError, describe_error
 from .i18n import _
 from . import dexopt, diag, i18n, isolation, splits
@@ -79,7 +79,7 @@ def resolve_target(paths: Paths, target: str) -> Path:
         return Path(target)
     if "/" not in target and PACKAGE_RE.fullmatch(target) and paths.apk(target).is_file():
         return paths.apk(target)
-    if "/" in target or target.lower().endswith((".apk", ".apks", ".xapk")):
+    if "/" in target or target.lower().endswith(APK_SUFFIXES):
         raise ApkError(
             _("cannot read {file}: no such file (inside the Flatpak sandbox only paths passed with "
               "--file-forwarding are visible: {command})").format(
@@ -260,8 +260,8 @@ def install_apk(paths: Paths, apk: Path, lang: str | None, env: Mapping[str, str
 
 
 def read_parts(paths: Paths, files: list[Path], lang: str | None, tmp: Path) -> tuple[ApkInfo, splits.SplitSet]:
-    """The app of one APK, of a base with its configuration parts, or of a bundle (.apks/.xapk); only the parts
-    for this computer (refused with IncompatibleError if there is no code for it)."""
+    """The app of one APK, of a base with its configuration parts, or of a bundle (.apks/.xapk/.apkm/.apkx); only
+    the parts for this computer (refused with IncompatibleError if there is no code for it)."""
     parts = splits.expand(files, tmp)
     if len(parts) == 1:
         info = read_apk_info(parts[0], lang)
@@ -484,7 +484,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--purge", action="store_true", help=_("with --remove/--remove-all: also delete the app data"))
     g = p.add_mutually_exclusive_group()
     g.add_argument("--install", metavar="APK", help=_("install the APK and add a menu entry; a split APK: the base "
-                                                      "and its parts, or one .apks/.xapk file"))
+                                                      "and its parts, or one .apks/.xapk/.apkm/.apkx file"))
     g.add_argument("--install-request", metavar="APK", help=argparse.SUPPRESS)  # from an app store, via ATL
     g.add_argument("--uninstall-request", metavar="PACKAGE", help=argparse.SUPPRESS)  # likewise
     g.add_argument("--details", metavar="PACKAGE", help=argparse.SUPPRESS)  # an app's settings: the window
@@ -537,6 +537,7 @@ def _main(argv: list[str], env: Mapping[str, str]) -> int:
         args = parser.parse_args([a for a in kept if a != "--"])
     except SystemExit as e:
         return e.code if isinstance(e.code, int) else 0
+    uri_option = args.uri is not None
     if args.uri and not tail and ":" not in args.uri:
         # a menu entry started without a link: the desktop drops its %u, so "--uri %u PKG" arrives as "--uri PKG"
         # (GLib, KDE). As Android's launcher intent (no data), that starts the app itself.
@@ -597,6 +598,11 @@ def _main(argv: list[str], env: Mapping[str, str]) -> int:
         return gui.run(paths, env)
     if not tail:
         parser.error(_("no APK given"))
+    if (level is None and target is None and args.sdk is None and not args.size and not uri_option
+            and len(tail) == 1 and Path(tail[0]).is_file() and is_apk_file(tail[0])):
+        # clicking/opening a package file: the focused package-installer flow, not a launcher
+        from . import package_installer
+        return package_installer.run(paths, env, [Path(tail[0])])
     return _start(paths, args, level, target, tail, env)
 
 
@@ -608,17 +614,29 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
     if args.uri:                                    # empty: the menu entry started without a link
         atl_args = [f"--uri={args.uri}", *atl_args]
     apk = resolve_target(paths, target)
-    info = cached_apk_info(paths, apk, lang_from_env(env), read_apk_info)
+    lang = lang_from_env(env)
+    if is_bundle(apk):
+        # a bundle passed with launch options (--size, --debug, ...): inspect it through its parts, never as a raw
+        # zip (read_apk_info rejects bundles); then install like any other package file and start the app
+        try:
+            with parts_dir(paths) as tmp:
+                info, _parts = read_parts(paths, [apk], lang, Path(tmp))
+        except splits.IncompatibleError as e:
+            from . import install_request
+            install_request.tell(describe_error(e), env)
+            raise
+    else:
+        info = cached_apk_info(paths, apk, lang, read_apk_info)
     if apk != paths.apk(info.package):
-        # no start without an install: an APK file (a double click) is installed the first time and again when it
-        # is another version than the installed one; otherwise the installed app starts
+        # no start without an install: a package file is installed the first time and again when it is another
+        # version than the installed one; otherwise the installed app starts
         own = paths.apk(info.package)
-        mine = cached_apk_info(paths, own, lang_from_env(env), read_apk_info) \
+        mine = cached_apk_info(paths, own, lang, read_apk_info) \
             if paths.meta(info.package).is_file() and own.is_file() else None
         if mine is None or (mine.version_code, mine.version_name) != (info.version_code, info.version_name):
             try:                                    # this app first: QUICK is all the start needs, FULL follows
                 with dexopt.urgent(paths, str(paths.apk(info.package))):
-                    install_files(paths, [apk], lang_from_env(env), env, flt=dexopt.QUICK)
+                    install_files(paths, [apk], lang, env, flt=dexopt.QUICK)
             except NoMenuEntry as e:                # installed all the same: start it, the menu entry is optional
                 _stderr(str(e))
             except splits.IncompatibleError as e:   # a double click has no terminal: say it in a window
@@ -626,7 +644,7 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
                 install_request.tell(describe_error(e), env)
                 raise
         apk = paths.apk(info.package)
-        info = cached_apk_info(paths, apk, lang_from_env(env), read_apk_info)
+        info = cached_apk_info(paths, apk, lang, read_apk_info)
     if args.size:
         size = parse_size(args.size)
     else:

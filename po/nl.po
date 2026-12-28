@@ -44,12 +44,8 @@ msgstr ""
 "bibliotheken, in plaats van een volledig Android-systeem te draaien."
 
 #: data/io.github.Jimbambuli.ApkStarter.metainfo.xml.in:18
-msgid ""
-"Bring your own APK: open it, double-click it, or add it to the application "
-"menu."
-msgstr ""
-"Neem je eigen APK mee: open het, dubbelklik erop of voeg het toe aan het "
-"toepassingsmenu."
+msgid "Bring your own APK, split APK or bundle (.apk, .apks, .xapk, .apkm, .apkx): open it, double-click it, or add it to the application menu."
+msgstr "Neem je eigen APK, gesplitste APK of bundel (.apk, .apks, .xapk, .apkm, .apkx) mee: open het, dubbelklik erop of voeg het toe aan het toepassingsmenu."
 
 #: data/io.github.Jimbambuli.ApkStarter.metainfo.xml.in:19
 msgid ""
@@ -116,9 +112,9 @@ msgstr "{file} is te groot ({size} bytes)"
 
 #: src/apk_starter/apkinfo.py:92
 #, python-brace-format
-msgid "split APK bundles (.apks/.xapk) are not supported yet: {file}"
+msgid "split APK bundles (.apks/.xapk/.apkm/.apkx) are not supported yet: {file}"
 msgstr ""
-"gesplitste APK-bundels (.apks/.xapk) worden nog niet ondersteund: {file}"
+"gesplitste APK-bundels (.apks/.xapk/.apkm/.apkx) worden nog niet ondersteund: {file}"
 
 #: src/apk_starter/apkinfo.py:98 src/apk_starter/apkinfo.py:127
 #: src/apk_starter/splits.py:82 src/apk_starter/splits.py:89
@@ -345,10 +341,10 @@ msgstr "met --remove/--remove-all: ook de appgegevens wissen"
 #: src/apk_starter/cli.py:435
 msgid ""
 "install the APK and add a menu entry; a split APK: the base and its parts, "
-"or one .apks/.xapk file"
+"or one .apks/.xapk/.apkm/.apkx file"
 msgstr ""
 "de APK installeren en een menu-item toevoegen; een gesplitste APK: de basis "
-"en de delen, of één .apks/.xapk-bestand"
+"en de delen, of één .apks/.xapk/.apkm/.apkx-bestand"
 
 #: src/apk_starter/cli.py:442
 msgid "download Aurora Store from F-Droid, check its signature and install it"
@@ -1242,9 +1238,9 @@ msgstr "{arch} (bevat ook {other})"
 #, python-brace-format
 msgid ""
 "{app} needs additional parts (split APKs) that are missing. Install the "
-"complete app (.apks, .xapk, .apkm or all split files together)."
+"complete app (.apks, .xapk, .apkm, .apkx or all split files together)."
 msgstr ""
-"{app} heeft extra onderdelen (split-APK's) nodig die ontbreken. Installeer de complete app (.apks, .xapk, .apkm of alle split-bestanden samen)."
+"{app} heeft extra onderdelen (split-APK's) nodig die ontbreken. Installeer de complete app (.apks, .xapk, .apkm, .apkx of alle split-bestanden samen)."
 
 #: src/apk_starter/splits.py:180
 #, python-brace-format
@@ -1272,6 +1268,10 @@ msgid ""
 msgstr ""
 "{app} bevat alleen programmacode voor ARM-processors en werkt niet op deze "
 "computer."
+
+#: src/apk_starter/package_installer.py:1
+msgid "No menu entry was created. Add it to start the app from the app grid."
+msgstr "Er is geen menu-item gemaakt. Voeg het toe om de app vanuit het app-raster te starten."
 
 #~ msgid "Options"
 #~ msgstr "Opties"

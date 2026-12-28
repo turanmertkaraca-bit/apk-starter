@@ -64,6 +64,7 @@ def box(tmp_path, monkeypatch):
         links[pkg] = list(mime_types)
     fake.install_launcher = install_launcher
     fake.uninstall_launcher = lambda pkg: calls.append(("uninstall", pkg))
+    fake.launch_launcher = lambda pkg: calls.append(("launch", pkg))
     monkeypatch.setitem(sys.modules, "apk_starter.portal", fake)
     monkeypatch.setattr(apk_starter, "portal", fake, raising=False)
     prefix = tmp_path / "prefix"
@@ -88,8 +89,9 @@ def test_debug_flag_does_not_eat_apk():
     assert split_diag_option(["--debug-full=d", "--", "app.apk"]) == (["--", "app.apk"], "debug-full", Path("d"))
 
 
-def test_missing_apk_path_exit_3_with_hint(box, capsys):
-    assert main(["/host/Downloads/app.apk"], env=box.env) == 3
+@pytest.mark.parametrize("name", ["app.apk", "app.apks", "app.xapk", "app.apkm", "app.apkx"])
+def test_missing_apk_path_exit_3_with_hint(box, capsys, name):
+    assert main([f"/host/Downloads/{name}"], env=box.env) == 3
     assert "--file-forwarding" in capsys.readouterr().err
 
 
@@ -98,10 +100,10 @@ def test_unknown_package_exit_2(box):
     assert main(["xx..yy"], env=box.env) == 2
 
 
-def test_invalid_apk_exit_3(box):
+def test_invalid_apk_exit_4(box):
     bad = box.tmp / "text.apk"
     bad.write_text("not a zip")
-    assert main([str(bad)], env=box.env) == 3
+    assert main([str(bad)], env=box.env) == 4
     assert not box.record.exists()
 
 
@@ -113,7 +115,7 @@ def test_start_passes_args_and_remembers_size(box):
     assert a[a.index("--sdk-int") + 1] == "34" and a[-2:] == ["-X", "-v"]
     assert a[a.index("--gapplication-app-id") + 1] == f"io.github.Jimbambuli.ApkStarter.{PKG}"
     assert rec["data_dir"] == str(box.data / "data" / PKG)
-    assert main([str(box.apk)], env=box.env) == 0
+    assert main([PKG], env=box.env) == 0
     a = json.loads(box.record.read_text())["argv"]
     assert a[a.index("-w") + 1] == "800"
 
@@ -147,7 +149,8 @@ def test_version_line(box, capsys):
 
 
 def test_normal_start_writes_no_log(box):
-    assert main([str(box.apk)], env=box.env) == 0
+    assert main(["--install", str(box.apk)], env=box.env) == 0
+    assert main([PKG], env=box.env) == 0
     assert box.record.exists() and not (box.data / "logs").exists()
 
 
@@ -266,6 +269,18 @@ def test_menu_entry_added_later_can_be_cancelled(box):
     assert add_menu_entry(apk_starter.paths.Paths.from_env(box.env), PKG, None) is False
 
 
+def test_menu_entry_added_later_surfaces_portal_errors(box):
+    """A portal response 2 (not the user cancelling) must reach the window as an error, not look cancelled."""
+    from apk_starter.cli import add_menu_entry
+    assert main(["--install", str(box.apk)], env=box.env) == 0
+
+    def broken(*a, **kw):
+        raise StarterError("portal call PrepareInstall failed: response 2")
+    box.fake.install_launcher = broken
+    with pytest.raises(StarterError, match="response 2"):
+        add_menu_entry(apk_starter.paths.Paths.from_env(box.env), PKG, None)
+
+
 def test_without_the_portal_no_menu_entry_is_offered(box):
     from apk_starter.cli import has_menu_entry
 
@@ -330,46 +345,54 @@ def test_installed_app_starts_without_compiling(box):
     assert json.loads(box.record.read_text())["argv"][0] == str(box.data / "apps" / f"{PKG}.apk")
 
 
-def test_apk_file_is_installed_on_the_first_start_then_the_installed_app_starts(box):
+def test_package_file_installs_headless_without_starting_then_package_starts(box, capsys):
     paths = apk_starter.paths.Paths.from_env(box.env)
     assert main([str(box.apk)], env=box.env) == 0                # e.g. a double click on the file
-    assert paths.meta(PKG).is_file() and paths.started(PKG).is_file()
+    assert paths.meta(PKG).is_file() and not paths.started(PKG).exists() and not box.record.exists()
+    assert "Demo installed" in capsys.readouterr().err
+    assert main([PKG], env=box.env) == 0                         # Start (or the menu entry) starts it
+    assert paths.started(PKG).is_file()
     assert json.loads(box.record.read_text())["argv"][0] == str(box.data / "apps" / f"{PKG}.apk")
-    n = len(box.art())
-    assert main([str(box.apk)], env=box.env) == 0                # installed: start only, no new install
-    assert len(box.art()) == n
+    box.record.unlink()
     newer = make_apk(box.tmp / "newer.apk", manifest=axml_manifest(version_code=8, version_name="1.3"))
-    assert main([str(newer)], env=box.env) == 0                  # another version: installed again
+    assert main([str(newer)], env=box.env) == 0                  # another version: installed again, not started
     assert json.loads(paths.meta(PKG).read_text())["version_name"] == "1.3"
+    assert not box.record.exists()
 
 
-def test_apk_file_starts_although_the_menu_entry_cannot_be_made(box, capsys):
+def test_package_file_installs_although_the_menu_entry_cannot_be_made(box, capsys):
     def boom(*a, **kw):
         raise PortalUnavailable("x")
     box.fake.install_launcher = boom                             # e.g. no DynamicLauncher portal (headless)
     paths = apk_starter.paths.Paths.from_env(box.env)
     assert main([str(box.apk)], env=box.env) == 0
-    assert paths.meta(PKG).is_file() and box.record.is_file()      # installed and started
+    assert paths.meta(PKG).is_file() and not box.record.exists()   # installed; no automatic start
     assert "installed without a menu entry" in capsys.readouterr().err
+    assert main([PKG], env=box.env) == 0
+    assert box.record.is_file()
 
 
-def test_after_a_flatpak_update_runtime_and_apps_are_rebuilt(box):
+def test_after_a_flatpak_update_runtime_and_started_app_are_rebuilt(box, monkeypatch):
+    import apk_starter.cli as cli
     other = make_apk(box.tmp / "other.apk", manifest=axml_manifest(package="org.example.other"))
     assert main(["--install", str(box.apk)], env=box.env) == 0
     assert main(["--install", str(other)], env=box.env) == 0
     n = len(box.art())
     box.info.write_text("[Instance]\napp-commit=bbbb\n")
-    assert main([PKG], env=box.env) == 0
+    monkeypatch.setattr(cli, "BACKGROUND_COMPILE_DELAY_S", 0.0)
+    assert main([PKG], env={**box.env, "FAKE_ATL_MODE": "sleep:0.5"}) == 0
     new = box.art()[n:]
     assert [c["prog"] for c in new[:2]] == ["dalvikvm", "dex2oat"]   # ART checks the runtime again, ghax
     assert (_dex(new[2]).endswith(f"{PKG}.apk"), _flt(new[2]), new[2]["sched_idle"]) == (True, "verify", False)
     rest = sorted((_dex(c).rsplit("/", 1)[1], _flt(c), c["sched_idle"]) for c in new[3:])
-    assert rest == [("org.example.demo.apk", "speed", True), ("org.example.other.apk", "speed", True)]
+    # only the started app is rebuilt (FULL in the background); the other stale app waits for its own start/window
+    assert rest == [("org.example.demo.apk", "speed", True)]
 
 
 def test_start_works_when_the_runtime_cannot_be_prepared(box, capsys):
     box.env["FAKE_ART_FAIL"] = "dalvikvm"
-    assert main([str(box.apk)], env=box.env) == 0
+    assert main([str(box.apk)], env=box.env) == 0                 # Package Installer (headless): installs FULL
+    assert main([PKG], env=box.env) == 0
     assert [c["prog"] for c in box.art()] == ["dalvikvm", "dalvikvm"]  # tried at the install and at the start
     assert box.record.exists() and "something went wrong" in capsys.readouterr().err
 
@@ -379,12 +402,13 @@ def test_apk_details_are_read_once_per_apk(box, monkeypatch):
     seen = []
     real = cli.read_apk_info
     monkeypatch.setattr(cli, "read_apk_info", lambda p, lang=None: seen.append(p) or real(p, lang))
-    assert main([str(box.apk)], env=box.env) == 0                # first start: read, installed
+    launch = ["--size", "800x600", str(box.apk)]
+    assert main(launch, env=box.env) == 0                        # explicit launch: read, installed, started
     n = len(seen)
-    assert main([str(box.apk)], env=box.env) == 0
+    assert main(launch, env=box.env) == 0
     assert len(seen) == n
     os.utime(box.apk, ns=(0, os.stat(box.apk).st_mtime_ns + 10**9))
-    assert main([str(box.apk)], env=box.env) == 0
+    assert main(launch, env=box.env) == 0
     assert len(seen) == n + 1
     rec = json.loads(box.record.read_text())
     assert rec["argv"][rec["argv"].index("--sdk-int") + 1] == "34"
@@ -416,12 +440,13 @@ def test_install_fills_the_apk_details_cache(box, monkeypatch):
 def test_direct_start_unpacks_native_libraries_before_atl(box):
     apk = make_apk(box.tmp / "libs.apk", manifest=axml_manifest(), files={"lib/x86_64/libx.so": b"x"})
     box.env["FAKE_ATL_CHECK"] = str(box.data / "data" / PKG / f"{PKG}.apk_" / "lib" / "libx.so")
-    assert main([str(apk)], env=box.env) == 0
+    assert main(["--size", "800x600", str(apk)], env=box.env) == 0
     assert json.loads(box.record.read_text())["check"]
 
 
 def test_normal_start_has_no_agent(box):
-    assert main([str(box.apk)], env=box.env) == 0
+    assert main(["--install", str(box.apk)], env=box.env) == 0
+    assert main([PKG], env=box.env) == 0
     assert not any(x.startswith("-agentpath") for x in json.loads(box.record.read_text())["argv"])
 
 
@@ -839,7 +864,7 @@ def test_start_ends_soon_after_the_app_even_when_the_background_compile_is_still
     monkeypatch.setattr(cli, "COMPILE_GRACE_S", 0.2)
     monkeypatch.setattr(cli, "_compile_later", lambda paths, env, locations, **kw: time.sleep(5))
     began = time.monotonic()
-    assert main([str(box.apk)], env=box.env) == 0
+    assert main(["--size", "800x600", str(box.apk)], env=box.env) == 0
     assert time.monotonic() - began < 3
 
 
@@ -847,6 +872,7 @@ def test_start_marks_its_app_as_first_while_it_prepares(box, monkeypatch):
     """The app being started pauses every other compile from before the runtime check until its own code and
     libraries are there; the background FULL compile afterwards is not part of that."""
     from apk_starter import dexopt
+    import apk_starter.cli as cli
     paths = apk_starter.paths.Paths.from_env(box.env)
     seen = {}
     real_runtime, real_compile = dexopt.ensure_runtime, dexopt.compile_app
@@ -871,8 +897,8 @@ def test_start_marks_its_app_as_first_while_it_prepares(box, monkeypatch):
     assert not dexopt.urgent_active(paths)
 
 
-def test_opening_an_apk_file_compiles_quick_first_and_full_in_the_background(box, monkeypatch):
-    """Double click on an APK: the install makes only what the start needs, with this app first; FULL follows."""
+def test_opening_an_apk_with_launch_options_compiles_quick_first_and_full_in_the_background(box, monkeypatch):
+    """Explicit launch (--size etc.) on an APK file: QUICK for the start, FULL in the background afterwards."""
     from apk_starter import dexopt
     paths = apk_starter.paths.Paths.from_env(box.env)
     calls = []
@@ -884,7 +910,7 @@ def test_opening_an_apk_file_compiles_quick_first_and_full_in_the_background(box
     monkeypatch.setattr(dexopt, "compile_app", compile_app)
     import apk_starter.cli as cli
     monkeypatch.setattr(cli, "BACKGROUND_COMPILE_DELAY_S", 0.0)
-    assert main([str(box.apk)], env={**box.env, "FAKE_ATL_MODE": "sleep:1"}) == 0
+    assert main(["--size", "800x600", str(box.apk)], env={**box.env, "FAKE_ATL_MODE": "sleep:1"}) == 0
     assert calls == [(dexopt.QUICK, False, True), (dexopt.FULL, True, False)]
     assert dexopt.app_filter(paths, str(paths.apk(PKG))) == dexopt.FULL
 
@@ -925,9 +951,10 @@ def test_crash_from_the_menu_entry_is_said_in_a_window(box, monkeypatch):
     from apk_starter import install_request
     said = []
     monkeypatch.setattr(install_request, "_dialog", lambda env, heading, body, buttons: said.append((heading, body)))
+    assert main(["--install", str(box.apk)], env=box.env) == 0
     env = {**box.env, "FAKE_ATL_MODE": "exit:10"}
-    assert main([str(box.apk)], env=env) == 10
+    assert main([PKG], env=env) == 10
     assert len(said) == 1 and "Demo" in said[0][0] and "10" in said[0][1]
-    assert main([str(box.apk)], env={**env, "APK_STARTER_FROM_WINDOW": "1"}) == 10
-    assert main([str(box.apk)], env={**box.env, "FAKE_ATL_MODE": "exit:0"}) == 0
+    assert main([PKG], env={**env, "APK_STARTER_FROM_WINDOW": "1"}) == 10
+    assert main([PKG], env={**box.env, "FAKE_ATL_MODE": "exit:0"}) == 0
     assert len(said) == 1

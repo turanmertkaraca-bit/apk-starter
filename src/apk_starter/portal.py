@@ -2,9 +2,10 @@
 A native build (native/, no Flatpak) has no portal for itself: it writes the entries into APK_STARTER_MENU_DIR."""
 import os
 import re
+import subprocess
 import uuid
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from collections.abc import Iterable
 
 from .apkinfo import PACKAGE_RE
 from .axml import LinkFilter
@@ -195,10 +196,35 @@ def install_launcher(pkg: str, label: str, icon: bytes, mime_types: list[str] = 
         return GLib.Variant("(ssva{sv})", ("", label, serialized, opts))
 
     response, results = _request(conn, Gio, GLib, iface, "PrepareInstall", prepare)
-    if response != 0 or "token" not in results:
+    if response == 1:                               # Request.Response: 1 = cancelled by the user
         raise LauncherCancelled(_("menu entry not created (cancelled)"))
+    results = results if isinstance(results, Mapping) else {}
+    if response != 0:
+        # 2 = other error (e.g. the portal could not write the entry); never pretend the user cancelled
+        reason = results.get("error") or f"response {response}"
+        raise StarterError(_("portal call {method} failed: {reason}").format(method="PrepareInstall", reason=reason))
+    token = results.get("token")
+    if not token:
+        reason = results.get("error") or "no token"
+        raise StarterError(_("portal call {method} failed: {reason}").format(method="PrepareInstall", reason=reason))
     _call(conn, Gio, GLib, iface, "Install",
-          GLib.Variant("(sssa{sv})", (results["token"], desktop_file_id(pkg), desktop_entry(pkg, label, mime_types), {})))
+          GLib.Variant("(sssa{sv})", (token, desktop_file_id(pkg), desktop_entry(pkg, label, mime_types), {})))
+
+
+def launch_launcher(pkg: str) -> None:
+    """Start an installed app the way its menu entry does: through the DynamicLauncher portal in the Flatpak (a
+    proper top-level instance of the Starter, not a child of a short-lived installer window); in a native build
+    or AppImage via the starter's own command, detached."""
+    _check_pkg(pkg)
+    if _native_menu_dir() is not None:
+        program = str(Paths.from_env(os.environ).program())
+        subprocess.Popen([program, pkg], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        return
+    Gio, GLib = _gi()
+    conn = _connect(Gio, GLib)
+    _call(conn, Gio, GLib, "org.freedesktop.portal.DynamicLauncher", "Launch",
+          GLib.Variant("(sa{sv})", (desktop_file_id(pkg), {})))
 
 
 def launcher_entry(pkg: str) -> str | None:
