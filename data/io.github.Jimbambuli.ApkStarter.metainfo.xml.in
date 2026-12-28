@@ -15,7 +15,7 @@
       Linux libraries instead of running a full Android system.
     </p>
     <ul>
-      <li>Bring your own APK: open it, double-click it, or add it to the application menu.</li>
+      <li>Bring your own APK, split APK or bundle (.apk, .apks, .xapk, .apkm, .apkx): open it, double-click it, or add it to the application menu.</li>
       <li>A small window lists your apps with icon, version and data size; start, uninstall or delete
         their data from there.</li>
       <li>Each app keeps its own data folder.</li>

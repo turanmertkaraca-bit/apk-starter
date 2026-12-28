@@ -12,7 +12,7 @@ from pathlib import Path
 from . import aurora, dexopt, diag, microg, permissions, splits, theme
 from .cli import (APP_ID, ENTRY_PREFIX, add_menu_entry, clear_data, has_menu_entry, install_files, lang_from_env,
                   microg_hint, native_notice, prepare_all, remove_app, remove_menu_entry, setup_microg, VERSION)
-from .apkinfo import read_apk_info
+from .apkinfo import APK_SUFFIXES, read_apk_info
 from .launch import cached_apk_info
 from .run import read_build_info
 from .install_request import wants_microg
@@ -1033,8 +1033,8 @@ class Window(Gtk.ApplicationWindow):
 
     def choose_apk(self) -> None:
         apks = Gtk.FileFilter(name=_("Android apps"))
-        for suffix in ("apk", "apks", "xapk"):
-            apks.add_suffix(suffix)
+        for suffix in APK_SUFFIXES:
+            apks.add_suffix(suffix.lstrip("."))
         apks.add_mime_type(APK_MIME)
         filters = Gio.ListStore.new(Gtk.FileFilter)
         filters.append(apks)

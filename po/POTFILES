@@ -22,3 +22,4 @@ src/apk_starter/portal.py
 src/apk_starter/resbin.py
 src/apk_starter/run.py
 src/apk_starter/splits.py
+src/apk_starter/package_installer.py

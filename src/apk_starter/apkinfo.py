@@ -20,6 +20,19 @@ MAX_PACKAGE = 255
 MAX_MANIFEST = 8 << 20
 MAX_ARSC = 128 << 20
 
+# The package files users can open: a plain APK and the split-APK bundle containers from bundletool/SAI (.apks),
+# APKPure (.xapk), APKMirror (.apkm) and APKPure's newer .apkx bundles.
+APK_SUFFIXES = (".apk", ".apks", ".xapk", ".apkm", ".apkx")
+BUNDLE_SUFFIXES = APK_SUFFIXES[1:]
+
+
+def is_apk_file(path: str | Path) -> bool:
+    return Path(path).suffix.lower() in APK_SUFFIXES
+
+
+def is_bundle(path: str | Path) -> bool:
+    return Path(path).suffix.lower() in BUNDLE_SUFFIXES
+
 
 @dataclass(frozen=True)
 class ApkInfo:
@@ -88,8 +101,8 @@ def _table(z: zipfile.ZipFile) -> ResourceTable | None:
 
 def read_apk_info(path: Path, lang: str | None = None) -> ApkInfo:
     path = Path(path)
-    if path.suffix.lower() in (".apks", ".xapk"):
-        raise ApkError(_("split APK bundles (.apks/.xapk) are not supported yet: {file}").format(file=path))
+    if is_bundle(path):
+        raise ApkError(_("split APK bundles (.apks/.xapk/.apkm/.apkx) are not supported yet: {file}").format(file=path))
     try:
         with zipfile.ZipFile(path) as z:
             try:

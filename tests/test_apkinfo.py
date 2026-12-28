@@ -53,8 +53,17 @@ def test_not_a_zip_and_split_bundle(tmp_path):
     (tmp_path / "a.apk").write_bytes(b"hello")
     with pytest.raises(ApkError, match="not an APK"):
         read_apk_info(tmp_path / "a.apk")
-    with pytest.raises(ApkError, match="split APK"):
-        read_apk_info(tmp_path / "a.xapk")
+    for suffix in (".apks", ".xapk", ".apkm", ".apkx", ".APKM"):
+        with pytest.raises(ApkError, match="split APK"):
+            read_apk_info(tmp_path / f"a{suffix}")
+
+
+def test_shared_package_suffixes():
+    from apk_starter import apkinfo, splits
+    assert apkinfo.APK_SUFFIXES == (".apk", ".apks", ".xapk", ".apkm", ".apkx")
+    assert apkinfo.BUNDLE_SUFFIXES == splits.BUNDLES == (".apks", ".xapk", ".apkm", ".apkx")
+    assert apkinfo.is_apk_file("APP.APK") and apkinfo.is_apk_file("app.apkx") and not apkinfo.is_apk_file("app.zip")
+    assert apkinfo.is_bundle("x.xapk") and not apkinfo.is_bundle("x.apk")
 
 
 def test_oversized_manifest_rejected(tmp_path, monkeypatch):
