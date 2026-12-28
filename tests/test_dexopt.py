@@ -118,9 +118,14 @@ def test_app_key_tracks_the_api_impl_jar_dex_and_art(art, tmp_path):
     bi.write_text("atl_commit=2\nart_commit=2\nbionic_commit=3\n")
     assert dexopt.runtime_key(p) != runtime
     assert dexopt.app_key(p) == key and dexopt.app_filter(p, loc) == "speed"
-    # changed framework classes (api-impl.jar) invalidate the app code, as ART's class path checksum does
-    with zipfile.ZipFile(jar, "w") as z:
-        z.writestr("classes.dex", b"dex-v2-changed")
+    # changed framework classes (api-impl.jar) invalidate the app code, as ART's class path checksum does;
+    # even when the new Flatpak file has the same size and mtime 0 (inode/ctime change)
+    tmp_jar = jar_dir / "api-impl.jar.new"
+    with zipfile.ZipFile(tmp_jar, "w") as z:
+        z.writestr("classes.dex", b"dex-v2")
+    os.utime(tmp_jar, ns=(0, 0))
+    os.replace(tmp_jar, jar)
+    os.utime(jar, ns=(0, 0))
     assert dexopt.app_key(p) != key and dexopt.app_filter(p, loc) is None
     key = dexopt.app_key(p)
     # an ART update invalidates the app code
@@ -315,6 +320,16 @@ def _wait_for(cond, seconds=5.0):
     assert cond()
 
 
+def test_urgent_compile_is_not_paused_by_another_apps_urgent_mark(art, tmp_path):
+    """MicroG packages are compiled inside the started app's urgent() mark, which belongs to another package."""
+    other = str(make_apk(tmp_path / "other.apk", manifest=axml_manifest()))
+    loc = str(make_apk(tmp_path / "service.apk", manifest=axml_manifest(package="org.example.svc")))
+    art.env["FAKE_ART_TICKS"] = str(tmp_path / "ticks")
+    with dexopt.urgent(art.paths, other):
+        dexopt.compile_app(art.paths, art.env, loc, "verify", is_urgent=True)
+    assert dexopt.app_filter(art.paths, loc) == "verify"
+
+
 def test_a_running_compile_pauses_while_an_app_is_started_and_goes_on_after(art, tmp_path):
     other = str(make_apk(tmp_path / "other.apk", manifest=axml_manifest()))
     started = str(make_apk(tmp_path / "started.apk", manifest=axml_manifest(package="org.example.s")))
@@ -364,7 +379,7 @@ def test_urgent_compile_keeps_better_code_that_arrived_meanwhile(art, tmp_path, 
     state = {"n": 0}
     keep_real = dexopt._dex2oat
 
-    def dex2oat(paths, env, location, context, flt, idle, keep=lambda: True):
+    def dex2oat(paths, env, location, context, flt, idle, keep=lambda: True, pausable=True):
         def keep_after_full():
             if state["n"] == 0:
                 state["n"] = 1
@@ -372,7 +387,7 @@ def test_urgent_compile_keeps_better_code_that_arrived_meanwhile(art, tmp_path, 
                     {"key": dexopt.runtime_key(paths), "apk": dexopt._apk_id(location), "filter": "speed"}))
                 dexopt.cache_file(paths, location).write_bytes(b"full")
             return keep()
-        return keep_real(paths, env, location, context, flt, idle, keep_after_full)
+        return keep_real(paths, env, location, context, flt, idle, keep_after_full, pausable=pausable)
     monkeypatch.setattr(dexopt, "_dex2oat", dex2oat)
     with dexopt._flock(lock):
         dexopt.compile_app(art.paths, art.env, loc, "verify", is_urgent=True)

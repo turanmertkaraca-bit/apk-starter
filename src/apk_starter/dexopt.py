@@ -127,7 +127,8 @@ def _api_impl_fingerprint(paths: Paths) -> str | None:
         st = path.stat()
     except OSError:
         return None
-    stamp = f"{st.st_size}:{st.st_mtime_ns}"
+    # Flatpak deployment sets mtime 0; inode/ctime change when a new deployment replaces the jar
+    stamp = f"{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{st.st_ino}"
     cache = _state_dir(paths) / "api-impl.json"
     try:
         saved = json.loads(cache.read_text(encoding="utf-8"))
@@ -421,7 +422,10 @@ def _compile_app_now(paths: Paths, env: Mapping[str, str], location: str, flt: s
             return
         apk = _apk_id(location)
         if _dex2oat(paths, env, location, app_context(paths), flt, idle,
-                    keep=(lambda: True) if got else (lambda: app_filter(paths, location) is None)):
+                    keep=(lambda: True) if got else (lambda: app_filter(paths, location) is None),
+                    # an urgent compile happens inside the start's urgent() mark (primary app and the microG
+                    # packages it loads); it must never pause itself on that mark
+                    pausable=not is_urgent):
             _write(_state_file(paths, location), json.dumps({"key": app_key(paths), "apk": apk, "filter": flt}))
 
 
