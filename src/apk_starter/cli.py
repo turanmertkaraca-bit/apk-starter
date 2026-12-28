@@ -754,6 +754,17 @@ def _prepare_start(paths: Paths, env: Mapping[str, str], pkg: str, apk: Path) ->
         return _prepare_start_urgent(paths, env, pkg, apk, location)
 
 
+def _microg_services(paths: Paths) -> list[tuple[str, Path]]:
+    """Installed microG packages (GmsCore, GsfProxy, Companion) that ATL loads into every app process."""
+    from . import microg
+    out = []
+    for service in microg.SERVICES:
+        service_apk = paths.apk(service)
+        if service_apk.is_file():
+            out.append((service, service_apk))
+    return out
+
+
 def _prepare_start_urgent(paths: Paths, env: Mapping[str, str], pkg: str, apk: Path, location: str) -> list[str]:
     try:
         dexopt.ensure_runtime(paths, env, _stderr)
@@ -766,6 +777,17 @@ def _prepare_start_urgent(paths: Paths, env: Mapping[str, str], pkg: str, apk: P
             _compile_and_unpack(paths, env, pkg, apk, dexopt.QUICK, is_urgent=True)
         except (StarterError, OSError):
             pass                # ART compiles it at the start and ATL unpacks, as before
+    # ATL loads the installed microG packages into this app's process; if their odex is stale after an ATL
+    # update, ART auto-compiles each of them with its default speed filter during startup (GMS alone minutes of
+    # CPU/RAM). Verify them now, once, before the app opens; later starts find them current.
+    for service, service_apk in _microg_services(paths):
+        service_location = str(service_apk)
+        if service_location == location or dexopt.app_filter(paths, service_location) is not None:
+            continue
+        try:
+            _compile_and_unpack(paths, env, service, service_apk, dexopt.QUICK, is_urgent=True)
+        except (StarterError, OSError):
+            pass
     if flt == dexopt.FULL or not dexopt.background_full_allowed(location):
         return []
     return [location]
