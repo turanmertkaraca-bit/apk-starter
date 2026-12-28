@@ -66,6 +66,8 @@ def test_finish_args_exact():
                              "--own-name=org.mpris.MediaPlayer2.*",
                              # microG: accounts in the secret store
                              "--talk-name=org.freedesktop.secrets",
+                             # notifications of the apps and the starter (GLib GNotification)
+                             "--talk-name=org.freedesktop.Notifications",
                              # the desktop's or phone's hardware services on the system bus (ATL's WifiManager,
                              # android.bluetooth, telephony, biometrics, NFC, sensors) and Bluetooth sockets
                              "--system-talk-name=org.freedesktop.NetworkManager", "--system-talk-name=org.bluez",

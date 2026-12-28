@@ -136,6 +136,9 @@ class Window(Gtk.ApplicationWindow):
         # what runs for an app, shown as a spinner in its row and in «Status» (no bar):
         self.working: dict[str, str] = {}           # the rebuild after an update, per app
         self.starting: set[str] = set()             # started, first window not there yet («Starting…»)
+        self.children: set[Gio.Subprocess] = set()  # app processes this window started, still running
+        self.starting_run: dict[str, int] = {}      # which launch put the app in `starting`
+        self.runs = 0
         self.jobs: dict[str, str] = {}              # delete data / uninstall
         self.pending: dict[int, list[str]] = {}     # installs and set-ups, before their app is in the list
         self.problems: dict[str, str] = {}          # the last failure of the rebuild, per app
@@ -266,7 +269,7 @@ class Window(Gtk.ApplicationWindow):
         sort_action = Gio.SimpleAction.new_stateful("sort", GLib.VariantType.new("s"), GLib.Variant("s", self.sort))
         sort_action.connect("activate", lambda a, v: (a.set_state(v), self.set_sort(v.get_string())))
         self.add_action(sort_action)
-        self.connect("close-request", lambda _w: self.remember() or False)
+        self.connect("close-request", self.on_close_request)
         self.stack.set_visible_child_name("loading")
         # installs and removals by another starter process (Aurora Store, the command line) show up here too
         self.apps_changed = 0
@@ -463,6 +466,15 @@ class Window(Gtk.ApplicationWindow):
             save_state(self.paths.window_state(), state)
         except OSError:
             pass                                    # only a convenience
+
+    def on_close_request(self, *_args) -> bool:
+        """Closing the window while app processes run hides it: they live in this Flatpak instance (its PID
+        namespace) and would end with it. The window stays in the application; activating it again shows it."""
+        self.remember()
+        if self.children:
+            self.set_visible(False)
+            return True
+        return False
 
     # -- layout: wide = list + details, narrow = one page at a time ----------------------------------------
     def do_size_allocate(self, width: int, height: int, baseline: int) -> None:
@@ -961,31 +973,51 @@ class Window(Gtk.ApplicationWindow):
         except GLib.Error as e:
             self.alert(_("Cannot start {app}").format(app=label_), e.message)
             return
+        self.children.add(proc)
+        self.runs += 1
+        run = self.runs
+        self.starting_run[pkg] = run
         self.set_starting(pkg, True)
         waited = [0]
 
+        def stop_starting() -> None:
+            if self.starting_run.get(pkg) != run:
+                return
+            self.starting_run.pop(pkg, None)
+            self.set_starting(pkg, False)
+
         def poll() -> bool:                         # the first window; the end of the process stops it too
             waited[0] += 1
-            if pkg not in self.starting:
+            if self.starting_run.get(pkg) != run:
                 return False
             if ready.exists() or waited[0] * READY_POLL_MS >= START_TIMEOUT_S * 1000:
                 ready.unlink(missing_ok=True)
-                self.set_starting(pkg, False)
+                stop_starting()
                 return False
             return True
         GLib.timeout_add(READY_POLL_MS, poll)
 
         def ended(p: Gio.Subprocess, res) -> None:
-            p.wait_finish(res)
-            ready.unlink(missing_ok=True)
-            self.set_starting(pkg, False)
+            try:
+                p.wait_finish(res)
+            except GLib.Error:
+                pass
+            self.children.discard(p)
+            if self.starting_run.get(pkg) == run:
+                ready.unlink(missing_ok=True)
+                stop_starting()
+            visible = self.get_visible()
             exited = p.get_if_exited()
             meaning = crash_meaning(exited, p.get_exit_status() if exited else p.get_term_sig())
-            if meaning is not None:
+            if meaning is not None and visible:
                 new = [rec for rec in diag.recordings(self.paths, pkg) if rec.path not in before]
                 self.crashed(label_, meaning, new[0].path if new else None)
-            if pkg in self.rows:
+            if pkg in self.rows and (visible or self.children):
                 self.refresh()                      # «last started», recordings
+            if not self.children and not visible:   # the last app ended while the window was hidden
+                application = self.get_application()
+                if application is not None:
+                    application.quit()
         proc.wait_async(None, ended)
 
     def activation_token(self) -> str | None:
@@ -1282,6 +1314,13 @@ def default_launcher() -> list[str]:
     return [sys.executable, os.path.realpath(sys.argv[0])]
 
 
+def present_window(win: Gtk.Window) -> None:
+    """Show a window that may be hidden (kept alive by running apps) and bring it to the front."""
+    if not win.get_visible():
+        win.set_visible(True)
+    win.present()
+
+
 def make_app() -> Gtk.Application:
     """The window's application, one per session. A running app (ATL) owns the Flatpak's bus name for notification
     clicks and lets it be replaced: the window takes it over (REPLACE), the app queues and gets it back. The window
@@ -1309,14 +1348,14 @@ def run(paths: Paths, env: Mapping[str, str], launcher: list[str] | None = None,
 
     def activate(a: Gtk.Application) -> None:
         win = window(a)
-        win.present()
+        present_window(win)
         if notice := native_notice(paths, env):
             win.alert(_("Without a sandbox"), notice)
 
     def show_app(_action, value: GLib.Variant) -> None:
         win = window(app)
         win.show_package(value.get_string())
-        win.present()
+        present_window(win)
     action = Gio.SimpleAction.new("show", GLib.VariantType.new("s"))
     action.connect("activate", show_app)
     app.add_action(action)
@@ -1324,7 +1363,7 @@ def run(paths: Paths, env: Mapping[str, str], launcher: list[str] | None = None,
     def setup_microg_now(*_a) -> None:
         win = window(app)
         win.setup_microg()
-        win.present()
+        present_window(win)
     microg_action = Gio.SimpleAction.new("setup-microg", None)
     microg_action.connect("activate", setup_microg_now)
     app.add_action(microg_action)
