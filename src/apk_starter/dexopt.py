@@ -87,7 +87,15 @@ def _vdex(oat: Path) -> Path:
 
 
 def runtime_key(paths: Paths) -> str:
-    """Changes with every Flatpak build (the commit); outside a Flatpak with the build-info file."""
+    """Identity of the compiled runtime and jars, from the pinned component commits in build-info. A Flatpak
+    rebuild that only changes the starter's Python code keeps the boot image and app caches; only a runtime
+    change (ATL, ART, api-impl) invalidates them. Without build-info, fall back to the Flatpak commit."""
+    try:
+        raw = paths.build_info().read_bytes()
+    except OSError:
+        raw = b""
+    if raw.strip():
+        return "build-info-" + hashlib.sha256(raw).hexdigest()[:16]
     cp = configparser.ConfigParser(interpolation=None, strict=False)
     try:
         cp.read(FLATPAK_INFO, encoding="utf-8")
@@ -96,10 +104,6 @@ def runtime_key(paths: Paths) -> str:
         commit = ""
     if commit:
         return commit
-    try:
-        raw = paths.build_info().read_bytes()
-    except OSError:
-        raw = b""
     return "build-info-" + hashlib.sha256(raw).hexdigest()[:16]
 
 
@@ -205,11 +209,15 @@ def _dex2oat(paths: Paths, env: Mapping[str, str], location: str, context: str, 
     tmp = out.parent / f".apk-starter-{os.getpid()}-{time.monotonic_ns()}"
     tmp.mkdir()
     isa, features = ISAS[platform.machine()]
+    cpus = len(os.sched_getaffinity(0))
+    # Idle background compiles take at most 2 threads: on a low-RAM tablet dex2oat's per-thread compiler
+    # state is what pushes the running app into swap, while two idle threads still finish small apps quickly.
+    jobs = max(1, min(cpus, 2)) if idle else cpus
     try:
         proc = _run(["dex2oat", f"--dex-file={location}", f"--oat-file={tmp / out.name}",
                      f"--instruction-set={isa}", f"--instruction-set-features={features}", "--host",
                      f"--boot-image={boot_image(paths)}", f"--class-loader-context={context}",
-                     f"--compiler-filter={flt}", f"-j{len(os.sched_getaffinity(0))}"],
+                     f"--compiler-filter={flt}", f"-j{jobs}"],
                     env, idle, (lambda: urgent_active(paths, own=location)) if pausable else None)
         if proc.returncode != 0 or not (tmp / out.name).is_file():
             raise DexoptError(_failure(proc))

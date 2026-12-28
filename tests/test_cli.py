@@ -837,7 +837,7 @@ def test_menu_entry_offers_the_app_for_files_it_takes_shared(box):
 def test_start_ends_soon_after_the_app_even_when_the_background_compile_is_still_running(box, monkeypatch):
     import apk_starter.cli as cli
     monkeypatch.setattr(cli, "COMPILE_GRACE_S", 0.2)
-    monkeypatch.setattr(cli, "_compile_later", lambda paths, env, locations: time.sleep(5))
+    monkeypatch.setattr(cli, "_compile_later", lambda paths, env, locations, **kw: time.sleep(5))
     began = time.monotonic()
     assert main([str(box.apk)], env=box.env) == 0
     assert time.monotonic() - began < 3
@@ -863,7 +863,8 @@ def test_start_marks_its_app_as_first_while_it_prepares(box, monkeypatch):
     assert main(["--install", str(box.apk)], env=box.env) == 0
     seen.clear()
     dexopt._state_file(paths, str(paths.apk(PKG))).unlink()         # its code is not current: the start makes it
-    assert main([PKG], env=box.env) == 0
+    monkeypatch.setattr(cli, "BACKGROUND_COMPILE_DELAY_S", 0.0)
+    assert main([PKG], env={**box.env, "FAKE_ATL_MODE": "sleep:1"}) == 0
     assert seen["runtime"] is True
     assert seen[dexopt.QUICK] == (True, True, False)
     assert seen[dexopt.FULL][1:] == (False, True)                   # in the background: idle, not first
@@ -881,9 +882,41 @@ def test_opening_an_apk_file_compiles_quick_first_and_full_in_the_background(box
         calls.append((flt, idle, dexopt.urgent_active(paths)))
         return real(p, e, loc, flt, idle=idle, is_urgent=is_urgent)
     monkeypatch.setattr(dexopt, "compile_app", compile_app)
-    assert main([str(box.apk)], env=box.env) == 0
+    import apk_starter.cli as cli
+    monkeypatch.setattr(cli, "BACKGROUND_COMPILE_DELAY_S", 0.0)
+    assert main([str(box.apk)], env={**box.env, "FAKE_ATL_MODE": "sleep:1"}) == 0
     assert calls == [(dexopt.QUICK, False, True), (dexopt.FULL, True, False)]
     assert dexopt.app_filter(paths, str(paths.apk(PKG))) == dexopt.FULL
+
+
+def test_background_full_compile_is_cancelled_when_the_app_ends_first(box, monkeypatch):
+    from apk_starter import dexopt
+    import apk_starter.cli as cli
+    paths = apk_starter.paths.Paths.from_env(box.env)
+    assert main(["--install", str(box.apk)], env=box.env) == 0
+    dexopt._state_file(paths, str(paths.apk(PKG))).unlink()
+    monkeypatch.setattr(cli, "BACKGROUND_COMPILE_DELAY_S", 5.0)
+    n = len(box.art())
+    began = time.monotonic()
+    assert main([PKG], env=box.env) == 0                         # fake ATL ends at once
+    assert time.monotonic() - began < 3
+    assert [_flt(c) for c in box.art()[n:]] == ["verify"]         # FULL never started
+
+
+def test_start_does_not_compile_other_stale_apps_in_the_background(box, monkeypatch):
+    from apk_starter import dexopt
+    import apk_starter.cli as cli
+    paths = apk_starter.paths.Paths.from_env(box.env)
+    other_pkg = "org.example.other"
+    other = make_apk(box.tmp / "other.apk", manifest=axml_manifest(package=other_pkg))
+    assert main(["--install", str(box.apk)], env=box.env) == 0
+    assert main(["--install", str(other)], env=box.env) == 0
+    # the other app has no current code: it is stale, but starting demo must not compile it
+    dexopt._state_file(paths, str(paths.apk(other_pkg))).unlink()
+    monkeypatch.setattr(cli, "BACKGROUND_COMPILE_DELAY_S", 0.0)
+    n = len(box.art())
+    assert main([PKG], env={**box.env, "FAKE_ATL_MODE": "sleep:0.5"}) == 0
+    assert all(str(paths.apk(other_pkg)) not in _dex(c) for c in box.art()[n:])
 
 
 def test_crash_from_the_menu_entry_is_said_in_a_window(box, monkeypatch):

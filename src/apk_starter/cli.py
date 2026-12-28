@@ -26,6 +26,7 @@ from .run import (read_build_info, run_atl)
 
 VERSION = "0.9.7"
 COMPILE_GRACE_S = 20.0      # how long the end of the app waits for the full compile that runs in the background
+BACKGROUND_COMPILE_DELAY_S = 30.0   # leave the first seconds of an app to its own startup and first frames
 APP_ID = "io.github.Jimbambuli.ApkStarter"
 # A test build's menu entries and windows are its own (profile), so they do not replace those of stable.
 _PROFILE = os.environ.get("APK_STARTER_PROFILE", "")
@@ -659,7 +660,10 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
     if paths.meta(info.package).is_file():         # «last started» in the window
         with contextlib.suppress(OSError):
             paths.started(info.package).touch()
-    background = threading.Thread(target=_compile_later, args=(paths, env, later), daemon=True)
+    cancel_background = threading.Event()
+    background = threading.Thread(target=_compile_later, args=(paths, env, later),
+                                  kwargs={"cancel": cancel_background, "delay": BACKGROUND_COMPILE_DELAY_S},
+                                  daemon=True)
     background.start()
     ended: dict = {}
     try:
@@ -683,14 +687,16 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
         # the Flatpak instance (and every process in it) ends with this one: a compile that is nearly done may
         # finish, a long one is given up (renamed into place only when done, tried again at the next start), so
         # that closing the last window always ends the Starter
+        cancel_background.set()
         background.join(COMPILE_GRACE_S)
 
 
 def _prepare_start(paths: Paths, env: Mapping[str, str], pkg: str, apk: Path) -> list[str]:
     """Before ATL: runtime if needed (e.g. after a Flatpak update), the app with QUICK if it has no current
-    code (direct start, F180), its native libraries meanwhile. Returns the APKs to compile with FULL in the
-    background while the app runs. The app being started comes first: every other compile is paused until
-    this is done (dexopt.urgent), and what the start needs is only the runtime and this app."""
+    code (direct start, F180), its native libraries meanwhile. Returns this app for the FULL compile in the
+    background while it runs (other stale apps are prepared on their own start or in the management window,
+    never competing with the app the user just opened). The app being started comes first: every other compile
+    is paused until this is done (dexopt.urgent), and what the start needs is only the runtime and this app."""
     location = str(apk)
     with dexopt.urgent(paths, location):
         return _prepare_start_urgent(paths, env, pkg, apk, location)
@@ -708,8 +714,7 @@ def _prepare_start_urgent(paths: Paths, env: Mapping[str, str], pkg: str, apk: P
             _compile_and_unpack(paths, env, pkg, apk, dexopt.QUICK, is_urgent=True)
         except (StarterError, OSError):
             pass                # ART compiles it at the start and ATL unpacks, as before
-    later = [] if flt == dexopt.FULL else [location]
-    return later + [loc for loc in dexopt.stale_installed(paths) if loc != location]
+    return [] if flt == dexopt.FULL else [location]
 
 
 def prepare_all(paths: Paths, env: Mapping[str, str], report: Callable[[str], None],
@@ -830,9 +835,20 @@ def _tell_crash(env: Mapping[str, str], label: str, rc: int, gpu_lost: bool = Fa
 
 
 def _compile_later(paths: Paths, env: Mapping[str, str], locations: list[str],
-                   working: Callable[[dict[str, str]], None] = lambda _w: None) -> None:
-    """Like Android's background dexopt: idle priority, renamed into place, a running app keeps its files."""
+                   working: Callable[[dict[str, str]], None] = lambda _w: None,
+                   cancel: threading.Event | None = None, delay: float = 0.0) -> None:
+    """Like Android's background dexopt: idle priority, renamed into place, a running app keeps its files.
+    When an app was just started, wait `delay` seconds first (and give up if it already ended) so the app
+    gets the tablet to itself while it starts."""
+    if delay > 0:
+        if cancel is not None:
+            if cancel.wait(delay):
+                return
+        else:
+            threading.Event().wait(delay)
     for i, loc in enumerate(locations):
+        if cancel is not None and cancel.is_set():
+            return
         if Path(loc).parent == paths.apps_dir():    # an installed app: its row in the window
             working({Path(l).stem: _("Preparing…") for l in locations[i:] if Path(l).parent == paths.apps_dir()})
         try:

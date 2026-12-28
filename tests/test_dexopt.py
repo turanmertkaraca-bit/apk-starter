@@ -73,6 +73,19 @@ def test_runtime_key_follows_the_flatpak_commit(art):
     assert dexopt.runtime_key(art.paths) != k1
 
 
+def test_runtime_key_prefers_build_info_over_the_flatpak_commit(art, tmp_path, monkeypatch):
+    monkeypatch.setattr(dexopt, "FLATPAK_INFO", art.info)
+    prefix = tmp_path / "prefix"
+    (prefix / "share/apk-starter").mkdir(parents=True)
+    (prefix / "share/apk-starter/build-info").write_text("atl_commit=1\nart_commit=2\n")
+    p = Paths(art.paths.data_home, art.paths.cache_home, prefix)
+    k1 = dexopt.runtime_key(p)
+    art.info.write_text("[Instance]\napp-commit=bbbb\n")          # starter-only Flatpak rebuild
+    assert dexopt.runtime_key(p) == k1
+    (prefix / "share/apk-starter/build-info").write_text("atl_commit=2\nart_commit=2\n")
+    assert dexopt.runtime_key(p) != k1
+
+
 def test_runtime_key_without_flatpak_uses_build_info(art, tmp_path, monkeypatch):
     monkeypatch.setattr(dexopt, "FLATPAK_INFO", tmp_path / "missing")
     prefix = tmp_path / "prefix"
@@ -178,7 +191,9 @@ def test_missing_dex2oat_is_a_dexopt_error(art, tmp_path):
 def test_background_compile_runs_idle(art, tmp_path):
     loc = str(make_apk(tmp_path / "demo.apk", manifest=axml_manifest()))
     dexopt.compile_app(art.paths, art.env, loc, "speed", idle=True)
-    assert art.calls()[-1]["sched_idle"]
+    call = art.calls()[-1]
+    assert call["sched_idle"]
+    assert arg(call, "-j") == str(max(1, min(len(os.sched_getaffinity(0)), 2)))
 
 
 def test_native_libraries_are_extracted_where_atl_looks(art, tmp_path):
