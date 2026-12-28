@@ -152,6 +152,19 @@ def setup(paths: Paths, env: Mapping[str, str], lang: str | None, report: Callab
             apk = Path(tmp) / f"{GMS}.apk"
             download(GMS, apk, fetch)
             info = install_files(paths, [apk], lang, env, report, warn, label=_("microG settings"))
+    # GsfProxy and Companion were copied into apps/ above without going through install_files: compile them too,
+    # so ART does not auto-compile them with the speed filter inside the first app that loads Play Services.
+    from . import dexopt
+    from .cli import _compile_and_unpack
+    for service in (GSF, VENDING):
+        service_apk = paths.apk(service)
+        if service_apk.is_file() and dexopt.app_filter(paths, str(service_apk)) is None:
+            try:
+                dexopt.ensure_runtime(paths, env, report)
+                _compile_and_unpack(paths, env, service, service_apk, dexopt.QUICK)
+            except (StarterError, OSError) as e:
+                warn(_("{app} could not be prepared in advance: {reason}").format(
+                    app=service_apk.name, reason=e))
     return info or read_apk_info(paths.apk(GMS), lang)
 
 

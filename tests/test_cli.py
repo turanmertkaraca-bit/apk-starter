@@ -929,6 +929,19 @@ def test_background_full_compile_is_cancelled_when_the_app_ends_first(box, monke
     assert [_flt(c) for c in box.art()[n:]] == ["verify"]         # FULL never started
 
 
+def test_start_prepares_stale_microg_packages_before_launch(box):
+    """ATL loads the installed microG APKs into the app process; stale odex would be speed-compiled by ART there."""
+    from apk_starter.paths import Paths
+    assert main(["--install", str(box.apk)], env=box.env) == 0
+    apps = Paths.from_env(box.env).apps_dir()
+    make_apk(apps / "com.android.vending.apk", manifest=axml_manifest(package="com.android.vending"))
+    n = len(box.art())
+    assert main([PKG], env=box.env) == 0
+    calls = [c for c in box.art()[n:] if c["prog"] == "dex2oat"]
+    vending = [c for c in calls if _dex(c).endswith("com.android.vending.apk")]
+    assert len(vending) == 1 and _flt(vending[0]) == "verify"
+
+
 def test_large_app_does_not_start_a_background_full_compile(box, monkeypatch):
     from apk_starter import dexopt
     import apk_starter.cli as cli
