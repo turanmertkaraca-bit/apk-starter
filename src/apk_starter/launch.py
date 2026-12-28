@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from . import microg, permissions
+from . import microg
 from .apkinfo import ApkInfo
 from .errors import UsageError
 from .i18n import _
@@ -106,6 +106,7 @@ def build_env(paths: Paths, pkg: str, base: Mapping[str, str]) -> dict[str, str]
     env["ATL_TITLEBAR"] = app.titlebar                 # chosen in the window, per app
     env.pop("ATL_DENIED_PERMISSIONS", None)
     if app.denied:                                  # switched off in the window: ATL answers «denied»
+        from . import permissions
         env["ATL_DENIED_PERMISSIONS"] = ",".join(permissions.denied_permissions(app.denied))
     env.pop("ATL_MOUSE_AS_TOUCH", None)
     if app.mouse_as_touch:                          # switched on in the window: the left mouse button is a finger

@@ -1,5 +1,4 @@
 """Run android-translation-layer as a child: optional log with versioned header and trailer, exit mapping."""
-import configparser
 import os
 import re
 import shlex
@@ -50,6 +49,7 @@ def read_build_info(path: Path) -> dict[str, str]:
 
 
 def runtime_name(flatpak_info: Path = Path("/.flatpak-info")) -> str:
+    import configparser
     cp = configparser.ConfigParser(interpolation=None, strict=False)
     try:
         cp.read(flatpak_info, encoding="utf-8")

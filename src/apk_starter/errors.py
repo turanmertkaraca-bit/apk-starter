@@ -6,6 +6,10 @@ class StarterError(Exception):
     code = 1
 
 
+class IncompleteDownload(ConnectionError):
+    """The server closed the connection before the announced number of bytes arrived."""
+
+
 class UsageError(StarterError):
     code = 2
 

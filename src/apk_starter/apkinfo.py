@@ -1,19 +1,22 @@
 """Read package, label, version, SDKs and icon from an APK without unpacking it."""
+from __future__ import annotations
+
 import contextlib
 import re
-import struct
-import sys
-import zipfile
-import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from .arsc import Config, ResourceTable, parse_table
-from .axml import LinkFilter, ResRef, Value, parse_manifest
 from .errors import ApkError, StarterError
-from .icons import png_size  # noqa: F401  (part of this module's interface)
-from . import icons
 from .i18n import _
+
+# The resource/manifest/icon parsers are only loaded when an APK actually has to be read: normal starts use the
+# cached ApkInfo (launch.cached_apk_info), and loading arsc/axml/icons/zipfile/zlib for every start cost ~0.2 s.
+# Their names stay module attributes/functions for compatibility.
+
+def png_size(data: bytes) -> tuple[int, int] | None:
+    from .icons import png_size as _png_size
+    return _png_size(data)
+
 
 PACKAGE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+")
 MAX_PACKAGE = 255
@@ -51,7 +54,7 @@ class ApkInfo:
     gecko_gpu: bool = False                         # GeckoView app with a GPU process (Firefox): gecko.py
 
 
-def _read(z: zipfile.ZipFile, name: str, limit: int) -> bytes:
+def _read(z, name: str, limit: int) -> bytes:
     info = z.getinfo(name)
     if info.file_size > limit:
         raise ApkError(_("{file} is too large ({size} bytes)").format(file=name, size=info.file_size))
@@ -66,7 +69,8 @@ def _pick(values: list[tuple[Config, str]], lang: str | None) -> str | None:
     return values[0][1] if values else None
 
 
-def _text(value: Value | None, table: ResourceTable | None, lang: str | None) -> str | None:
+def _text(value, table, lang: str | None) -> str | None:
+    from .axml import ResRef
     if isinstance(value, str):
         return value
     if isinstance(value, ResRef) and table is not None:
@@ -77,6 +81,11 @@ def _text(value: Value | None, table: ResourceTable | None, lang: str | None) ->
 def read_icon(base: Path, parts: list[Path]) -> bytes | None:
     """The icon looked up in the base and its configuration parts (an app store puts the bitmaps into density
     parts); None if there is none or a file cannot be read."""
+    import struct
+    import zipfile
+    import zlib
+    from . import icons
+    from .axml import parse_manifest
     try:
         with contextlib.ExitStack() as stack:
             sources = []
@@ -92,7 +101,8 @@ def read_icon(base: Path, parts: list[Path]) -> bytes | None:
         return None
 
 
-def _table(z: zipfile.ZipFile) -> ResourceTable | None:
+def _table(z):
+    from .arsc import parse_table
     try:
         return parse_table(_read(z, "resources.arsc", MAX_ARSC))
     except (KeyError, ApkError):
@@ -100,6 +110,12 @@ def _table(z: zipfile.ZipFile) -> ResourceTable | None:
 
 
 def read_apk_info(path: Path, lang: str | None = None) -> ApkInfo:
+    import struct
+    import zipfile
+    import zlib
+    from . import icons
+    from .arsc import parse_table
+    from .axml import parse_manifest
     path = Path(path)
     if is_bundle(path):
         raise ApkError(_("split APK bundles (.apks/.xapk/.apkm/.apkx) are not supported yet: {file}").format(file=path))
@@ -145,6 +161,7 @@ def read_apk_info(path: Path, lang: str | None = None) -> ApkInfo:
 
 
 def main(argv: list[str]) -> int:
+    import sys
     for name in argv:
         try:
             i = read_apk_info(Path(name))
@@ -156,4 +173,5 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    import sys
     sys.exit(main(sys.argv[1:]))

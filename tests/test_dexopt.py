@@ -97,6 +97,71 @@ def test_runtime_key_without_flatpak_uses_build_info(art, tmp_path, monkeypatch)
     assert dexopt.runtime_key(p) != k1
 
 
+def test_app_key_keeps_app_caches_across_atl_updates_and_follows_art(art, tmp_path):
+    prefix = tmp_path / "prefix"
+    bi = prefix / "share/apk-starter/build-info"
+    bi.parent.mkdir(parents=True)
+    bi.write_text("atl_commit=1\nart_commit=2\nbionic_commit=3\n")
+    p = Paths(art.paths.data_home, art.paths.cache_home, prefix)
+    loc = str(make_apk(tmp_path / "demo.apk", manifest=axml_manifest()))
+    dexopt.compile_app(p, art.env, loc, "speed")
+    assert dexopt.app_filter(p, loc) == "speed"
+    key, runtime = dexopt.app_key(p), dexopt.runtime_key(p)
+    # an ATL (or bionic) update changes the runtime marker but not the app's compiled code
+    bi.write_text("atl_commit=2\nart_commit=2\nbionic_commit=4\n")
+    assert dexopt.runtime_key(p) != runtime
+    assert dexopt.app_key(p) == key and dexopt.app_filter(p, loc) == "speed"
+    # an ART update invalidates the app code
+    bi.write_text("atl_commit=2\nart_commit=3\nbionic_commit=4\n")
+    assert dexopt.app_key(p) != key and dexopt.app_filter(p, loc) is None
+
+
+def test_large_apps_are_not_background_full_compiled(art, tmp_path, monkeypatch):
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    loc = str(make_apk(tmp_path / "demo.apk", manifest=axml_manifest()))
+    assert not dexopt.background_full_allowed(loc)
+    dexopt.compile_app(art.paths, art.env, loc, "speed", idle=True)
+    assert art.calls() == [] and dexopt.app_filter(art.paths, loc) is None
+    apps = art.paths.apps_dir()
+    apps.mkdir(parents=True)
+    apk = apps / "org.example.big.apk"
+    apk.write_bytes(Path(loc).read_bytes())
+    (apps / "org.example.big.json").write_text(json.dumps({"package": "org.example.big"}))
+    assert dexopt.stale_installed(art.paths) == []
+
+
+def test_idle_compile_waits_for_free_memory(art, tmp_path, monkeypatch):
+    loc = str(make_apk(tmp_path / "demo.apk", manifest=axml_manifest()))
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 10)
+    dexopt.compile_app(art.paths, art.env, loc, "speed", idle=True)
+    assert art.calls() == []
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    dexopt.compile_app(art.paths, art.env, loc, "speed", idle=True)
+    assert dexopt.app_filter(art.paths, loc) == "speed"
+
+
+def test_only_one_background_compile_at_a_time(art, tmp_path, monkeypatch):
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    loc = str(make_apk(tmp_path / "demo.apk", manifest=axml_manifest()))
+    with dexopt._flock(dexopt._background_lock(art.paths)):
+        dexopt.compile_app(art.paths, art.env, loc, "speed", idle=True)
+        assert art.calls() == []
+        dexopt.compile_app(art.paths, art.env, loc, "verify", is_urgent=True)
+        assert dexopt.app_filter(art.paths, loc) == "verify"
+
+
+def test_cleanup_removes_stale_compile_temp_dirs(art):
+    cache = dexopt.dalvik_cache(art.paths, art.env)
+    cache.mkdir(parents=True)
+    old, fresh = cache / ".apk-starter-1-1", cache / ".apk-starter-1-2"
+    old.mkdir()
+    fresh.mkdir()
+    os.utime(old, (0, 0))
+    dexopt.clean_stale_tmp(art.paths, art.env)
+    assert not old.exists() and fresh.exists()
+
+
 def test_runtime_is_prepared_once_by_art_itself(art):
     msgs = []
     dexopt.ensure_runtime(art.paths, art.env, msgs.append)

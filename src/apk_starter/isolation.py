@@ -32,7 +32,6 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from .apkinfo import PACKAGE_RE
-from .microg import SERVICES
 from .paths import Paths
 
 RELAY_ENV = "APK_STARTER_RELAY"
@@ -129,6 +128,7 @@ class Sandbox:
 
     def exposed(self) -> tuple[list[Path], list[Path], list[Path], list[Path]]:
         """(rw, ro, rw if present, ro if present)."""
+        from .microg import SERVICES
         p, pkg = self.paths, self.pkg
         rw = [p.data(pkg), self.home, p.data_home / "keyrings"]
         rw += [p.data(m) / f"{m}.apk_" for m in SERVICES if m != pkg and (p.data(pkg) / f"{m}.apk_").is_symlink()]

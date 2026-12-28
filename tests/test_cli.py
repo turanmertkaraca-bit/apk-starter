@@ -929,6 +929,28 @@ def test_background_full_compile_is_cancelled_when_the_app_ends_first(box, monke
     assert [_flt(c) for c in box.art()[n:]] == ["verify"]         # FULL never started
 
 
+def test_large_app_does_not_start_a_background_full_compile(box, monkeypatch):
+    from apk_starter import dexopt
+    import apk_starter.cli as cli
+    paths = apk_starter.paths.Paths.from_env(box.env)
+    assert main(["--install", str(box.apk)], env=box.env) == 0
+    dexopt._state_file(paths, str(paths.apk(PKG))).unlink()       # the start makes QUICK code
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    monkeypatch.setattr(cli, "BACKGROUND_COMPILE_DELAY_S", 0.0)
+    n = len(box.art())
+    assert main([PKG], env={**box.env, "FAKE_ATL_MODE": "sleep:0.5"}) == 0
+    assert [_flt(c) for c in box.art()[n:]] == ["verify"]         # no FULL afterwards
+
+
+def test_installing_a_large_app_uses_quick_instead_of_full(box, monkeypatch):
+    from apk_starter import dexopt
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    assert main(["--install", str(box.apk)], env=box.env) == 0
+    app_calls = [c for c in box.art() if c["prog"] == "dex2oat" and _dex(c).endswith(f"{PKG}.apk")]
+    assert [_flt(c) for c in app_calls] == ["verify"]
+
+
 def test_start_does_not_compile_other_stale_apps_in_the_background(box, monkeypatch):
     from apk_starter import dexopt
     import apk_starter.cli as cli

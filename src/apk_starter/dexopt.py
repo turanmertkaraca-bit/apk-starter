@@ -13,7 +13,8 @@ Here the same files are put where ART and ATL look for them, so the first start 
 
 Every path and argument is spelled exactly as ART/ATL spell them (see rundgang/startzeit-2026-11-01):
 ART only takes a file whose name and recorded class loader context match its own."""
-import configparser
+from __future__ import annotations
+
 import contextlib
 import fcntl
 import hashlib
@@ -22,13 +23,10 @@ import os
 import platform
 import shutil
 import signal
-import subprocess
 import time
-import zipfile
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path, PurePosixPath
 
-from . import splits
 from .errors import StarterError
 from .i18n import _
 from .paths import Paths
@@ -42,6 +40,13 @@ FULL = "speed"          # what ART uses without a filter, i.e. the code quality 
 QUICK = "verify"        # Android's install filter without a profile: no AOT code, 6x faster to make
 STALE_TMP_S = 3600
 PAUSE_POLL_S = 0.2      # how often a running compile looks whether an app is being started
+# On the 1.9 GB tablet a FULL compile of a large APK (WhatsApp 177 MB: 6+ min, ~800 MB RSS and >1 GB swap on four
+# threads) never finished while the app ran, and its memory pressure made the running app slower, not faster.
+# Automatic background FULL compiles are only worth it for small apps; big apps keep QUICK (verify + ART's JIT)
+# unless the user explicitly installs/prepares them.
+BACKGROUND_FULL_MAX_BYTES = 32 << 20
+BACKGROUND_MIN_AVAILABLE_MB = 150
+MEMINFO = Path("/proc/meminfo")
 
 
 class DexoptError(StarterError):
@@ -86,14 +91,19 @@ def _vdex(oat: Path) -> Path:
     return oat.with_name(oat.name[:-len(oat.suffix)] + ".vdex")
 
 
+def _build_info_bytes(paths: Paths) -> bytes:
+    try:
+        return paths.build_info().read_bytes()
+    except OSError:
+        return b""
+
+
 def runtime_key(paths: Paths) -> str:
     """Identity of the compiled runtime and jars, from the pinned component commits in build-info. A Flatpak
     rebuild that only changes the starter's Python code keeps the boot image and app caches; only a runtime
     change (ATL, ART, api-impl) invalidates them. Without build-info, fall back to the Flatpak commit."""
-    try:
-        raw = paths.build_info().read_bytes()
-    except OSError:
-        raw = b""
+    import configparser
+    raw = _build_info_bytes(paths)
     if raw.strip():
         return "build-info-" + hashlib.sha256(raw).hexdigest()[:16]
     cp = configparser.ConfigParser(interpolation=None, strict=False)
@@ -105,6 +115,48 @@ def runtime_key(paths: Paths) -> str:
     if commit:
         return commit
     return "build-info-" + hashlib.sha256(raw).hexdigest()[:16]
+
+
+def app_key(paths: Paths) -> str:
+    """Identity of an app's compiled code. ART's compiler version (art_commit) decides the format and what the
+    code can run on; an ATL update (ATL/api-impl/natives) only changes the Java/native runtime the app calls at
+    run time, while its dex bytecode is unchanged. Keeping app odex files across ATL updates avoids recompiling
+    every app (55 s QUICK for WhatsApp) and losing its compiled code on each Flatpak build. Without art_commit
+    in build-info (e.g. native builds or tests), use the full runtime key."""
+    raw = _build_info_bytes(paths)
+    if raw.strip():
+        for line in raw.decode("utf-8", "replace").splitlines():
+            name, sep, value = line.partition("=")
+            value = value.strip()
+            if sep and name.strip() == "art_commit" and value:
+                return "art-" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+    return runtime_key(paths)
+
+
+def memory_available_mb() -> int | None:
+    """MemAvailable from /proc/meminfo, None if it cannot be read."""
+    try:
+        for line in MEMINFO.read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def background_full_allowed(location: str) -> bool:
+    """Whether an automatic (not user-requested) FULL compile of this app is worthwhile. Big APKs take minutes
+    and hundreds of MB of RAM/swap on this tablet; they are kept at QUICK (verify + JIT) instead."""
+    try:
+        size = os.stat(location).st_size
+    except OSError:
+        return False
+    return 0 < size <= BACKGROUND_FULL_MAX_BYTES
+
+
+def _background_memory_ok() -> bool:
+    available = memory_available_mb()
+    return available is None or available >= BACKGROUND_MIN_AVAILABLE_MB
 
 
 def _state_dir(paths: Paths) -> Path:
@@ -166,6 +218,7 @@ def urgent_active(paths: Paths, own: str | None = None) -> bool:
 def _run(cmd: list[str], env: Mapping[str, str], idle: bool = False,
          paused: Callable[[], bool] | None = None) -> subprocess.CompletedProcess:
     """`paused`: asked every PAUSE_POLL_S; while it says yes the program is stopped (SIGSTOP), see urgent()."""
+    import subprocess
     def lower_priority() -> None:
         with contextlib.suppress(OSError, AttributeError):
             os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
@@ -194,7 +247,7 @@ def _run(cmd: list[str], env: Mapping[str, str], idle: bool = False,
     return subprocess.CompletedProcess(cmd, proc.returncode, b"", err)
 
 
-def _failure(proc: subprocess.CompletedProcess) -> str:
+def _failure(proc) -> str:
     lines = [l for l in proc.stderr.decode("utf-8", "replace").splitlines() if l.strip()]
     return lines[-1].strip() if lines else f"exit {proc.returncode}"
 
@@ -240,6 +293,11 @@ def _clean_tmp(cache: Path) -> None:
                     shutil.rmtree(d, ignore_errors=True)
 
 
+def clean_stale_tmp(paths: Paths, env: Mapping[str, str]) -> None:
+    """Called on app starts so leftover temp dirs are cleaned even when the runtime is already prepared."""
+    _clean_tmp(dalvik_cache(paths, env))
+
+
 def runtime_ready(paths: Paths, env: Mapping[str, str] | None = None) -> bool:
     try:
         ready = _marker(paths).read_text(encoding="utf-8") == runtime_key(paths)
@@ -282,10 +340,10 @@ def _apk_id(location: str) -> list[int] | None:
 
 
 def app_filter(paths: Paths, location: str) -> str | None:
-    """Filter of the app's compiled code if it is current (same Flatpak build, same APK), else None."""
+    """Filter of the app's compiled code if it is current (same ART runtime and APK), else None."""
     try:
         state = json.loads(_state_file(paths, location).read_text(encoding="utf-8"))
-        if (state["key"] == runtime_key(paths) and state["apk"] == _apk_id(location)
+        if (state["key"] == app_key(paths) and state["apk"] == _apk_id(location)
                 and cache_file(paths, location).is_file()):
             return state["filter"]
     except (OSError, ValueError, KeyError, TypeError):
@@ -293,11 +351,30 @@ def app_filter(paths: Paths, location: str) -> str | None:
     return None
 
 
+def _background_lock(paths: Paths) -> Path:
+    return paths.cache_home / "apk-starter" / "locks" / "background.lock"
+
+
 def compile_app(paths: Paths, env: Mapping[str, str], location: str, flt: str, idle: bool = False,
                 is_urgent: bool = False) -> None:
     """dex2oat for the APK at `location` (the path ATL is given). Skipped if another process compiles it,
     unless `is_urgent` (the app is being started, inside urgent()): then the app gets its code now if it has
-    none, whoever else works on it. While an app is being started, the compile of every other app is paused."""
+    none, whoever else works on it. While an app is being started, the compile of every other app is paused.
+    Idle (background) compiles also need the single background slot, enough free memory and an app small enough:
+    on the tablet concurrent dex2oat processes or a large FULL compile push the running app into swap."""
+    if idle and not is_urgent:
+        if not background_full_allowed(location) or not _background_memory_ok():
+            return
+        with _flock(_background_lock(paths), blocking=False) as slot:
+            if not slot:
+                return
+            _compile_app_now(paths, env, location, flt, idle, is_urgent)
+    else:
+        _compile_app_now(paths, env, location, flt, idle, is_urgent)
+
+
+def _compile_app_now(paths: Paths, env: Mapping[str, str], location: str, flt: str, idle: bool,
+                     is_urgent: bool) -> None:
     lock = paths.cache_home / "apk-starter" / "locks" / (cache_file(paths, location).name + ".lock")
     with _flock(lock, blocking=False) as got:
         if not got and (not is_urgent or app_filter(paths, location) is not None):
@@ -305,12 +382,14 @@ def compile_app(paths: Paths, env: Mapping[str, str], location: str, flt: str, i
         apk = _apk_id(location)
         if _dex2oat(paths, env, location, app_context(paths), flt, idle,
                     keep=(lambda: True) if got else (lambda: app_filter(paths, location) is None)):
-            _write(_state_file(paths, location), json.dumps({"key": runtime_key(paths), "apk": apk, "filter": flt}))
+            _write(_state_file(paths, location), json.dumps({"key": app_key(paths), "apk": apk, "filter": flt}))
 
 
 def extract_natives(paths: Paths, pkg: str, apk: Path) -> None:
     """ATL's extractFromAPK("lib/<abi>/", "lib/") for the ABI ATL picks (splits.primary_abi): same target, and a
     file newer than the APK is kept."""
+    import zipfile
+    from . import splits
     lib = paths.data(pkg) / f"{pkg}.apk_" / "lib"
     apk_mtime = os.stat(apk).st_mtime_ns
     try:
@@ -339,10 +418,11 @@ def extract_natives(paths: Paths, pkg: str, apk: Path) -> None:
 
 
 def stale_installed(paths: Paths) -> list[str]:
-    """Installed apps whose compiled code is missing or not FULL for this Flatpak build."""
+    """Installed apps whose compiled code is missing or not FULL for this ART runtime and which are small enough
+    for an automatic background FULL compile (big apps stay QUICK; see background_full_allowed)."""
     out = []
     for meta in sorted(paths.apps_dir().glob("*.json")):
         loc = str(paths.apps_dir() / f"{meta.stem}.apk")
-        if os.path.isfile(loc) and app_filter(paths, loc) != FULL:
+        if os.path.isfile(loc) and app_filter(paths, loc) != FULL and background_full_allowed(loc):
             out.append(loc)
     return out

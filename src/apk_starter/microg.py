@@ -11,16 +11,34 @@ import json
 import os
 import re
 import time
-import urllib.error
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from . import apksig
 from .apkinfo import ApkInfo, read_apk_info
-from .aurora import IncompleteDownload, _get
-from .errors import StarterError
+from .errors import IncompleteDownload, StarterError
 from .i18n import _
 from .paths import Paths
+
+
+def apksig_verify(path: Path):
+    """Signature check without importing apksig (and zipfile/zlib) on normal app starts."""
+    from . import apksig
+    return apksig.verify(path)
+
+
+def _get(url: str, limit: int, sink) -> None:
+    """Default HTTP fetch: aurora (urllib, http.client, ssl) is only loaded when microG is downloaded."""
+    from . import aurora
+    return aurora._get(url, limit, sink)
+
+
+def __getattr__(name):
+    # tests and callers patch microg.apksig; keep that attribute available without paying its import at startup
+    if name == "apksig":
+        from . import apksig
+        globals()[name] = apksig
+        return apksig
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 GMS = "com.google.android.gms"
 GSF = "com.google.android.gsf"
@@ -81,6 +99,7 @@ def download(pkg: str, dest: Path, fetch: Callable[[str, int, Callable[[bytes], 
              signer: str = SIGNER) -> ApkInfo:
     """The newest APK of `pkg` from the microG repository into dest, checked: SHA-256 of the file (from the index,
     and pinned for GsfProxy), for GmsCore and Companion also the v2 signature by the NOGAPPS certificate, package name and version."""
+    import urllib.error
     fetch = fetch or _get
     try:
         entry = _entry(_index(fetch), pkg)
@@ -98,7 +117,7 @@ def download(pkg: str, dest: Path, fetch: Callable[[str, int, Callable[[bytes], 
         raise StarterError(_("the downloaded {package} does not match its checksum; it was not installed").format(
             package=pkg))
     if pkg in SIGNED:
-        found = apksig.verify(dest).cert_sha256
+        found = apksig_verify(dest).cert_sha256
         if found != signer:
             raise StarterError(_("the downloaded microG is not signed by the NOGAPPS Project (certificate {found}); "
                                  "it was not installed").format(found=found))
