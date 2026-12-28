@@ -97,23 +97,35 @@ def test_runtime_key_without_flatpak_uses_build_info(art, tmp_path, monkeypatch)
     assert dexopt.runtime_key(p) != k1
 
 
-def test_app_key_keeps_app_caches_across_atl_updates_and_follows_art(art, tmp_path):
+def test_app_key_tracks_the_api_impl_jar_dex_and_art(art, tmp_path):
+    import zipfile
     prefix = tmp_path / "prefix"
     bi = prefix / "share/apk-starter/build-info"
     bi.parent.mkdir(parents=True)
     bi.write_text("atl_commit=1\nart_commit=2\nbionic_commit=3\n")
+    jar_dir = prefix / "lib/java/dex/android_translation_layer"
+    jar_dir.mkdir(parents=True)
+    (prefix / "lib/art").mkdir(parents=True)
+    jar = jar_dir / "api-impl.jar"
+    with zipfile.ZipFile(jar, "w") as z:
+        z.writestr("classes.dex", b"dex-v1")
     p = Paths(art.paths.data_home, art.paths.cache_home, prefix)
     loc = str(make_apk(tmp_path / "demo.apk", manifest=axml_manifest()))
     dexopt.compile_app(p, art.env, loc, "speed")
     assert dexopt.app_filter(p, loc) == "speed"
     key, runtime = dexopt.app_key(p), dexopt.runtime_key(p)
-    # an ATL (or bionic) update changes the runtime marker but not the app's compiled code
-    bi.write_text("atl_commit=2\nart_commit=2\nbionic_commit=4\n")
+    # an ATL update that leaves api-impl.jar's dex files unchanged keeps the app's compiled code
+    bi.write_text("atl_commit=2\nart_commit=2\nbionic_commit=3\n")
     assert dexopt.runtime_key(p) != runtime
     assert dexopt.app_key(p) == key and dexopt.app_filter(p, loc) == "speed"
-    # an ART update invalidates the app code
-    bi.write_text("atl_commit=2\nart_commit=3\nbionic_commit=4\n")
+    # changed framework classes (api-impl.jar) invalidate the app code, as ART's class path checksum does
+    with zipfile.ZipFile(jar, "w") as z:
+        z.writestr("classes.dex", b"dex-v2-changed")
     assert dexopt.app_key(p) != key and dexopt.app_filter(p, loc) is None
+    key = dexopt.app_key(p)
+    # an ART update invalidates the app code
+    bi.write_text("atl_commit=2\nart_commit=3\nbionic_commit=3\n")
+    assert dexopt.app_key(p) != key
 
 
 def test_large_apps_are_not_background_full_compiled(art, tmp_path, monkeypatch):

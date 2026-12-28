@@ -117,19 +117,59 @@ def runtime_key(paths: Paths) -> str:
     return "build-info-" + hashlib.sha256(raw).hexdigest()[:16]
 
 
+def _api_impl_fingerprint(paths: Paths) -> str | None:
+    """Hash of the dex files in api-impl.jar (not its zip metadata). ART validates an app odex against the dex
+    checksums of the class path it was compiled with (ClassLoaderContext classpath element checksum), so this
+    digest is what actually decides whether an app's compiled code is still valid; a native-only ATL rebuild
+    with the same Java classes keeps it. Cached by jar size/mtime so normal starts only stat the file."""
+    path = Path(jar(paths, "api-impl.jar"))
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    stamp = f"{st.st_size}:{st.st_mtime_ns}"
+    cache = _state_dir(paths) / "api-impl.json"
+    try:
+        saved = json.loads(cache.read_text(encoding="utf-8"))
+        if saved["stamp"] == stamp and saved["digest"]:
+            return saved["digest"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        import zipfile
+        digest = hashlib.sha256()
+        with zipfile.ZipFile(path) as z:
+            names = sorted(n for n in z.namelist() if n.startswith("classes") and n.endswith(".dex"))
+            if not names:
+                return None
+            for name in names:
+                digest.update(name.encode("utf-8"))
+                digest.update(z.read(name))
+        value = digest.hexdigest()[:16]
+    except (OSError, zipfile.BadZipFile, KeyError, RuntimeError):
+        return None
+    with contextlib.suppress(OSError):
+        _write(cache, json.dumps({"stamp": stamp, "digest": value}))
+    return value
+
+
 def app_key(paths: Paths) -> str:
-    """Identity of an app's compiled code. ART's compiler version (art_commit) decides the format and what the
-    code can run on; an ATL update (ATL/api-impl/natives) only changes the Java/native runtime the app calls at
-    run time, while its dex bytecode is unchanged. Keeping app odex files across ATL updates avoids recompiling
-    every app (55 s QUICK for WhatsApp) and losing its compiled code on each Flatpak build. Without art_commit
-    in build-info (e.g. native builds or tests), use the full runtime key."""
+    """Identity of an app's compiled code: ART's compiler/runtime version (art_commit, bionic_commit) and the
+    actual api-impl.jar dex contents that ART checks against the odex class path. Unlike hashing all of build-info
+    this keeps app odex files across ATL/Flatpak rebuilds that do not change the Java framework classes, while
+    still invalidating them when ART would reject them anyway. Without build-info or api-impl.jar (native builds
+    or tests), use the full runtime key."""
     raw = _build_info_bytes(paths)
     if raw.strip():
+        fields: dict[str, str] = {}
         for line in raw.decode("utf-8", "replace").splitlines():
             name, sep, value = line.partition("=")
-            value = value.strip()
-            if sep and name.strip() == "art_commit" and value:
-                return "art-" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+            if sep:
+                fields[name.strip()] = value.strip()
+        art, bionic = fields.get("art_commit", ""), fields.get("bionic_commit", "")
+        api_impl = _api_impl_fingerprint(paths)
+        if art and api_impl:
+            return "app-" + hashlib.sha256(f"{art}\n{bionic}\n{api_impl}".encode("utf-8")).hexdigest()[:16]
     return runtime_key(paths)
 
 
