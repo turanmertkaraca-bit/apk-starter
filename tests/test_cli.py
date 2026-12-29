@@ -384,9 +384,8 @@ def test_after_a_flatpak_update_runtime_and_started_app_are_rebuilt(box, monkeyp
     new = box.art()[n:]
     assert [c["prog"] for c in new[:2]] == ["dalvikvm", "dex2oat"]   # ART checks the runtime again, ghax
     assert (_dex(new[2]).endswith(f"{PKG}.apk"), _flt(new[2]), new[2]["sched_idle"]) == (True, "verify", False)
-    rest = sorted((_dex(c).rsplit("/", 1)[1], _flt(c), c["sched_idle"]) for c in new[3:])
-    # only the started app is rebuilt (FULL in the background); the other stale app waits for its own start/window
-    assert rest == [("org.example.demo.apk", "speed", True)]
+    # only the started app is verified; no FULL compile runs while the app is open, the other stale app waits
+    assert new[3:] == []
 
 
 def test_start_works_when_the_runtime_cannot_be_prepared(box, capsys):
@@ -893,12 +892,12 @@ def test_start_marks_its_app_as_first_while_it_prepares(box, monkeypatch):
     assert main([PKG], env={**box.env, "FAKE_ATL_MODE": "sleep:1"}) == 0
     assert seen["runtime"] is True
     assert seen[dexopt.QUICK] == (True, True, False)
-    assert seen[dexopt.FULL][1:] == (False, True)                   # in the background: idle, not first
+    assert dexopt.FULL not in seen                                  # no FULL compile while the app runs
     assert not dexopt.urgent_active(paths)
 
 
-def test_opening_an_apk_with_launch_options_compiles_quick_first_and_full_in_the_background(box, monkeypatch):
-    """Explicit launch (--size etc.) on an APK file: QUICK for the start, FULL in the background afterwards."""
+def test_opening_an_apk_with_launch_options_compiles_quick_without_a_background_full(box, monkeypatch):
+    """Explicit launch (--size etc.) on an APK file: QUICK for the start; no FULL compile while the app runs."""
     from apk_starter import dexopt
     paths = apk_starter.paths.Paths.from_env(box.env)
     calls = []
@@ -911,8 +910,8 @@ def test_opening_an_apk_with_launch_options_compiles_quick_first_and_full_in_the
     import apk_starter.cli as cli
     monkeypatch.setattr(cli, "BACKGROUND_COMPILE_DELAY_S", 0.0)
     assert main(["--size", "800x600", str(box.apk)], env={**box.env, "FAKE_ATL_MODE": "sleep:1"}) == 0
-    assert calls == [(dexopt.QUICK, False, True), (dexopt.FULL, True, False)]
-    assert dexopt.app_filter(paths, str(paths.apk(PKG))) == dexopt.FULL
+    assert calls == [(dexopt.QUICK, False, True)]
+    assert dexopt.app_filter(paths, str(paths.apk(PKG))) == dexopt.QUICK
 
 
 def test_background_full_compile_is_cancelled_when_the_app_ends_first(box, monkeypatch):
@@ -929,10 +928,12 @@ def test_background_full_compile_is_cancelled_when_the_app_ends_first(box, monke
     assert [_flt(c) for c in box.art()[n:]] == ["verify"]         # FULL never started
 
 
-def test_start_prepares_stale_microg_packages_before_launch(box):
-    """ATL loads the installed microG APKs into the app process; stale odex would be speed-compiled by ART there."""
+def test_start_prepares_stale_microg_packages_for_an_app_that_uses_gms(box):
+    """ATL loads the installed microG APKs into an app that uses Play Services; stale odex would be speed-compiled
+    by ART there. A game without GMS does not pay for this."""
     from apk_starter.paths import Paths
-    assert main(["--install", str(box.apk)], env=box.env) == 0
+    apk = make_apk(box.tmp / "gms.apk", manifest=axml_manifest(meta_data=["com.google.android.gms.version"]))
+    assert main(["--install", str(apk)], env=box.env) == 0
     apps = Paths.from_env(box.env).apps_dir()
     make_apk(apps / "com.android.vending.apk", manifest=axml_manifest(package="com.android.vending"))
     n = len(box.art())
@@ -940,6 +941,16 @@ def test_start_prepares_stale_microg_packages_before_launch(box):
     calls = [c for c in box.art()[n:] if c["prog"] == "dex2oat"]
     vending = [c for c in calls if _dex(c).endswith("com.android.vending.apk")]
     assert len(vending) == 1 and _flt(vending[0]) == "verify"
+
+
+def test_start_skips_microg_packages_for_an_app_without_gms(box):
+    from apk_starter.paths import Paths
+    assert main(["--install", str(box.apk)], env=box.env) == 0
+    apps = Paths.from_env(box.env).apps_dir()
+    make_apk(apps / "com.android.vending.apk", manifest=axml_manifest(package="com.android.vending"))
+    n = len(box.art())
+    assert main([PKG], env=box.env) == 0
+    assert all(not _dex(c).endswith("com.android.vending.apk") for c in box.art()[n:])
 
 
 def test_large_app_does_not_start_a_background_full_compile(box, monkeypatch):

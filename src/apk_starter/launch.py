@@ -101,6 +101,10 @@ def build_env(paths: Paths, pkg: str, base: Mapping[str, str]) -> dict[str, str]
     env["ANDROID_APP_DATA_DIR"] = str(data)
     microg.link_into(paths, pkg)                    # microG: Play Services for every app
     env["ATL_UGLY_ENABLE_WEBVIEW"] = "1"
+    # CasperOS sets GSK_RENDERER=ngl in /etc/environment; GTK 4.24 renamed that renderer to gl and warns on
+    # every start ("The new GL renderer has been renamed to gl"). Keep explicit other renderer choices.
+    if base.get("GSK_RENDERER") == "ngl":
+        env["GSK_RENDERER"] = "gl"
     env.pop("ATL_SYSTEM_TITLEBAR", None)
     app = load_settings(paths.settings()).app(pkg)
     env["ATL_TITLEBAR"] = app.titlebar                 # chosen in the window, per app

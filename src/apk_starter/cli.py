@@ -151,6 +151,8 @@ def rename_old_splits(paths: Paths, pkg: str) -> None:
     """Parts an older starter (up to 0.9.6) stored as <name>.apk get Android's name split_<name>.apk; the split name
     comes from each part's manifest. A part that cannot be read stays as it is (ATL reports it at the start)."""
     from . import splits
+    if not any(not f.name.startswith("split_") for f in paths.installed_splits(pkg)):
+        return
     with package_lock(paths, pkg):
         for f in paths.installed_splits(pkg):
             try:
@@ -698,18 +700,12 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
             _stderr(_("cannot write {file}: {reason}").format(file=e.filename, reason=e.strerror or e))
     if args.size:
         remember_size(paths, info.package, size)
-    later = _prepare_start(paths, env, info.package, apk_path)
+    uses_gms = info.uses_gms or info.package in ("com.google.android.gms", "com.google.android.gsf",
+                                                   "com.android.vending")
+    _prepare_start(paths, env, info.package, apk_path, prepare_microg=uses_gms)
     if paths.meta(info.package).is_file():         # «last started» in the window
         with contextlib.suppress(OSError):
             paths.started(info.package).touch()
-    cancel_background = background = None
-    if later:                                       # only start a thread (and import threading) when there is work
-        import threading
-        cancel_background = threading.Event()
-        background = threading.Thread(target=_compile_later, args=(paths, env, later),
-                                      kwargs={"cancel": cancel_background, "delay": BACKGROUND_COMPILE_DELAY_S},
-                                      daemon=True)
-        background.start()
     ended: dict = {}
     try:
         if debug_dir is not None:
@@ -734,28 +730,22 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
             except StarterError as e:               # the folder stays
                 _stderr(str(e))
             diag.prune(paths, info.package)
-        # the Flatpak instance (and every process in it) ends with this one: a compile that is nearly done may
-        # finish, a long one is given up (renamed into place only when done, tried again at the next start), so
-        # that closing the last window always ends the Starter
-        if background is not None:
-            cancel_background.set()
-            background.join(COMPILE_GRACE_S)
 
 
-def _prepare_start(paths: Paths, env: Mapping[str, str], pkg: str, apk: Path) -> list[str]:
+def _prepare_start(paths: Paths, env: Mapping[str, str], pkg: str, apk: Path,
+                   prepare_microg: bool = True) -> None:
     """Before ATL: runtime if needed (e.g. after a Flatpak update), the app with QUICK if it has no current
-    code (direct start, F180), its native libraries meanwhile. Returns this app for the FULL compile in the
-    background while it runs (other stale apps are prepared on their own start or in the management window,
-    never competing with the app the user just opened). The app being started comes first: every other compile
-    is paused until this is done (dexopt.urgent), and what the start needs is only the runtime and this app."""
+    code (direct start, F180), and its native libraries. No FULL compile runs while the app is opening/running:
+    on the 1.9 GB tablet a background dex2oat of even a small app competes with the foreground app (games!).
+    The management window prepares stale apps when opened; explicit installs compile small apps FULL."""
     location = str(apk)
     dexopt.clean_stale_tmp(paths, env)
     with dexopt.urgent(paths, location):
-        return _prepare_start_urgent(paths, env, pkg, apk, location)
+        _prepare_start_urgent(paths, env, pkg, apk, location, prepare_microg)
 
 
 def _microg_services(paths: Paths) -> list[tuple[str, Path]]:
-    """Installed microG packages (GmsCore, GsfProxy, Companion) that ATL loads into every app process."""
+    """Installed microG packages (GmsCore, GsfProxy, Companion) that ATL loads into an app process."""
     from . import microg
     out = []
     for service in microg.SERVICES:
@@ -765,12 +755,13 @@ def _microg_services(paths: Paths) -> list[tuple[str, Path]]:
     return out
 
 
-def _prepare_start_urgent(paths: Paths, env: Mapping[str, str], pkg: str, apk: Path, location: str) -> list[str]:
+def _prepare_start_urgent(paths: Paths, env: Mapping[str, str], pkg: str, apk: Path, location: str,
+                          prepare_microg: bool = True) -> None:
     try:
         dexopt.ensure_runtime(paths, env, _stderr)
     except (StarterError, OSError) as e:
         _stderr(_("the Android runtime could not be prepared in advance: {reason}").format(reason=describe_error(e)))
-        return []
+        return
     flt = dexopt.app_filter(paths, location)
     if flt is None:
         try:
@@ -778,19 +769,18 @@ def _prepare_start_urgent(paths: Paths, env: Mapping[str, str], pkg: str, apk: P
         except (StarterError, OSError):
             pass                # ART compiles it at the start and ATL unpacks, as before
     # ATL loads the installed microG packages into this app's process; if their odex is stale after an ATL
-    # update, ART auto-compiles each of them with its default speed filter during startup (GMS alone minutes of
-    # CPU/RAM). Verify them now, once, before the app opens; later starts find them current.
-    for service, service_apk in _microg_services(paths):
-        service_location = str(service_apk)
-        if service_location == location or dexopt.app_filter(paths, service_location) is not None:
-            continue
-        try:
-            _compile_and_unpack(paths, env, service, service_apk, dexopt.QUICK, is_urgent=True)
-        except (StarterError, OSError):
-            pass
-    if flt == dexopt.FULL or not dexopt.background_full_allowed(location):
-        return []
-    return [location]
+    # update, ART auto-compiles each of them with its default speed filter during startup. Verify them once,
+    # before an app that actually uses Google Play services opens; games without GMS skip this entirely.
+    if prepare_microg:
+        for service, service_apk in _microg_services(paths):
+            service_location = str(service_apk)
+            if service_location == location or dexopt.app_filter(paths, service_location) is not None:
+                continue
+            try:
+                _compile_and_unpack(paths, env, service, service_apk, dexopt.QUICK, is_urgent=True)
+            except (StarterError, OSError):
+                pass
+    return None
 
 
 def prepare_all(paths: Paths, env: Mapping[str, str], report: Callable[[str], None],

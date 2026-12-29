@@ -77,6 +77,13 @@ def test_command_and_env(tmp_path):
     assert env["ATL_APP_DETAILS_COMMAND"] == f"{program} --details"
 
 
+def test_deprecated_ngl_gsk_renderer_is_mapped_to_gl(tmp_path):
+    p = Paths(tmp_path / "d", tmp_path / "c", Path("/app"))
+    assert build_env(p, "org.example.demo", {"GSK_RENDERER": "ngl"})["GSK_RENDERER"] == "gl"
+    assert build_env(p, "org.example.demo", {"GSK_RENDERER": "cairo"})["GSK_RENDERER"] == "cairo"
+    assert "GSK_RENDERER" not in build_env(p, "org.example.demo", {})
+
+
 def test_titlebar_of_the_app_reaches_atl(tmp_path):
     p = Paths(tmp_path / "d", tmp_path / "c", Path("/app"))
     save_settings(p.settings(), Settings().with_app("org.a", titlebar="system").with_app("org.b", titlebar="system-navigation"))
