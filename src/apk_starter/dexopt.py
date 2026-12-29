@@ -24,6 +24,7 @@ import platform
 import shutil
 import signal
 import time
+import zipfile
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path, PurePosixPath
 
@@ -38,14 +39,19 @@ ISAS = {"x86_64": ("x86_64", "-ssse3,-sse4.1,-sse4.2,-avx,-avx2,-popcnt"),
         "aarch64": ("arm64", "-a53,-crc,-lse,-fp16,-dotprod")}
 FULL = "speed"          # what ART uses without a filter, i.e. the code quality apps had so far
 QUICK = "verify"        # Android's install filter without a profile: no AOT code, 6x faster to make
+PROFILE = "speed-profile"  # Android's background filter for an app with an embedded baseline profile
+PROFILE_ENTRY = "assets/dexopt/baseline.prof"
+PROFILE_META_ENTRY = "assets/dexopt/baseline.profm"
 STALE_TMP_S = 3600
 PAUSE_POLL_S = 0.2      # how often a running compile looks whether an app is being started
 # On the 1.9 GB tablet a FULL compile of a large APK (WhatsApp 177 MB: 6+ min, ~800 MB RSS and >1 GB swap on four
 # threads) never finished while the app ran, and its memory pressure made the running app slower, not faster.
 # Automatic background FULL compiles are only worth it for small apps; big apps keep QUICK (verify + ART's JIT)
-# unless the user explicitly installs/prepares them.
+# unless they ship a baseline profile, whose hot methods speed-profile compiles in the background (WhatsApp:
+# ~85 s and ~250 MB on two idle threads) instead of ART's JIT compiling them again at every start.
 BACKGROUND_FULL_MAX_BYTES = 32 << 20
 BACKGROUND_MIN_AVAILABLE_MB = 150
+BACKGROUND_PROFILE_MIN_AVAILABLE_MB = 300
 MEMINFO = Path("/proc/meminfo")
 
 
@@ -195,9 +201,36 @@ def background_full_allowed(location: str) -> bool:
     return 0 < size <= BACKGROUND_FULL_MAX_BYTES
 
 
-def _background_memory_ok() -> bool:
+def has_baseline_profile(location: str) -> bool:
+    """Whether the APK ships ART's baseline profile (assets/dexopt/baseline.prof)."""
+    try:
+        with zipfile.ZipFile(location) as z:
+            return PROFILE_ENTRY in z.namelist()
+    except (OSError, zipfile.BadZipFile, RuntimeError, EOFError, ValueError):
+        return False
+
+
+def preferred_filter(location: str) -> str:
+    """The compile filter an automatic preparation should give this APK: FULL for small apps; large apps stay
+    QUICK (verify + JIT) unless they carry a baseline profile, which makes speed-profile compile just their hot
+    methods once instead of JITting them at every start."""
+    if background_full_allowed(location):
+        return FULL
+    if has_baseline_profile(location):
+        return PROFILE
+    return QUICK
+
+
+def background_eligible(location: str) -> bool:
+    """Whether an automatic (background) compile should prepare this app: small (FULL) or a large app with a
+    baseline profile (speed-profile)."""
+    return preferred_filter(location) != QUICK
+
+
+def _background_memory_ok(flt: str) -> bool:
     available = memory_available_mb()
-    return available is None or available >= BACKGROUND_MIN_AVAILABLE_MB
+    required = BACKGROUND_PROFILE_MIN_AVAILABLE_MB if flt == PROFILE else BACKGROUND_MIN_AVAILABLE_MB
+    return available is None or available >= required
 
 
 def _state_dir(paths: Paths) -> Path:
@@ -293,6 +326,23 @@ def _failure(proc) -> str:
     return lines[-1].strip() if lines else f"exit {proc.returncode}"
 
 
+def _extract_profile(location: str, dest: Path) -> Path | None:
+    """Write the APK's embedded baseline profile (and its metadata, if present) into `dest` for dex2oat's
+    --profile-file, which reads the companion .profm next to it. None if the APK has no readable profile."""
+    try:
+        with zipfile.ZipFile(location) as z:
+            names = set(z.namelist())
+            if PROFILE_ENTRY not in names:
+                return None
+            dest.mkdir(parents=True, exist_ok=True)
+            for entry in (PROFILE_ENTRY, PROFILE_META_ENTRY):
+                if entry in names:
+                    (dest / PurePosixPath(entry).name).write_bytes(z.read(entry))
+    except (OSError, zipfile.BadZipFile, RuntimeError, EOFError, ValueError, KeyError):
+        return None
+    return dest / "baseline.prof"
+
+
 def _dex2oat(paths: Paths, env: Mapping[str, str], location: str, context: str, flt: str, idle: bool,
              keep: Callable[[], bool] = lambda: True, pausable: bool = True) -> bool:
     """Compile into a private directory next to the target, then rename: never rewrite a mapped file.
@@ -308,11 +358,17 @@ def _dex2oat(paths: Paths, env: Mapping[str, str], location: str, context: str, 
     # state is what pushes the running app into swap, while two idle threads still finish small apps quickly.
     jobs = max(1, min(cpus, 2)) if idle else cpus
     try:
-        proc = _run(["dex2oat", f"--dex-file={location}", f"--oat-file={tmp / out.name}",
-                     f"--instruction-set={isa}", f"--instruction-set-features={features}", "--host",
-                     f"--boot-image={boot_image(paths)}", f"--class-loader-context={context}",
-                     f"--compiler-filter={flt}", f"-j{jobs}"],
-                    env, idle, (lambda: urgent_active(paths, own=location)) if pausable else None)
+        args = ["dex2oat", f"--dex-file={location}", f"--oat-file={tmp / out.name}",
+                f"--instruction-set={isa}", f"--instruction-set-features={features}", "--host",
+                f"--boot-image={boot_image(paths)}", f"--class-loader-context={context}",
+                f"--compiler-filter={flt}"]
+        if flt == PROFILE:
+            profile = _extract_profile(location, tmp / "profile")
+            if profile is None:
+                raise DexoptError(_("no baseline profile in {file}").format(file=location))
+            args.append(f"--profile-file={profile}")
+        args.append(f"-j{jobs}")
+        proc = _run(args, env, idle, (lambda: urgent_active(paths, own=location)) if pausable else None)
         if proc.returncode != 0 or not (tmp / out.name).is_file():
             raise DexoptError(_failure(proc))
         if not keep():
@@ -401,10 +457,11 @@ def compile_app(paths: Paths, env: Mapping[str, str], location: str, flt: str, i
     """dex2oat for the APK at `location` (the path ATL is given). Skipped if another process compiles it,
     unless `is_urgent` (the app is being started, inside urgent()): then the app gets its code now if it has
     none, whoever else works on it. While an app is being started, the compile of every other app is paused.
-    Idle (background) compiles also need the single background slot, enough free memory and an app small enough:
-    on the tablet concurrent dex2oat processes or a large FULL compile push the running app into swap."""
+    Idle (background) compiles also need the single background slot, enough free memory and an app eligible for
+    automatic preparation (small, or large with a baseline profile): on the tablet concurrent dex2oat processes
+    or a large FULL compile push the running app into swap."""
     if idle and not is_urgent:
-        if not background_full_allowed(location) or not _background_memory_ok():
+        if not background_eligible(location) or not _background_memory_ok(flt):
             return
         with _flock(_background_lock(paths), blocking=False) as slot:
             if not slot:
@@ -462,11 +519,13 @@ def extract_natives(paths: Paths, pkg: str, apk: Path) -> None:
 
 
 def stale_installed(paths: Paths) -> list[str]:
-    """Installed apps whose compiled code is missing or not FULL for this ART runtime and which are small enough
-    for an automatic background FULL compile (big apps stay QUICK; see background_full_allowed)."""
+    """Installed apps whose compiled code is missing or not of the filter automatic preparation wants (FULL for
+    small apps, speed-profile for large apps with a baseline profile; big apps without one stay QUICK)."""
     out = []
     for meta in sorted(paths.apps_dir().glob("*.json")):
         loc = str(paths.apps_dir() / f"{meta.stem}.apk")
-        if os.path.isfile(loc) and app_filter(paths, loc) != FULL and background_full_allowed(loc):
-            out.append(loc)
+        if os.path.isfile(loc):
+            target = preferred_filter(loc)
+            if target != QUICK and app_filter(paths, loc) != target:
+                out.append(loc)
     return out

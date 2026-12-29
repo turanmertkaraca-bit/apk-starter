@@ -1004,3 +1004,32 @@ def test_crash_from_the_menu_entry_is_said_in_a_window(box, monkeypatch):
     assert main([PKG], env={**env, "APK_STARTER_FROM_WINDOW": "1"}) == 10
     assert main([PKG], env={**box.env, "FAKE_ATL_MODE": "exit:0"}) == 0
     assert len(said) == 1
+
+
+def test_installing_a_large_app_with_baseline_profile_uses_speed_profile(box, monkeypatch):
+    from apk_starter import dexopt
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    apk = make_apk(box.tmp / "profile.apk", manifest=axml_manifest(),
+                   files={"assets/dexopt/baseline.prof": b"pro\x00010\x00"})
+    assert main(["--install", str(apk)], env=box.env) == 0
+    app_calls = [c for c in box.art() if c["prog"] == "dex2oat" and _dex(c).endswith(f"{PKG}.apk")]
+    assert [_flt(c) for c in app_calls] == ["speed-profile"]
+    assert app_calls[0]["profile_exists"]
+
+
+def test_window_rebuild_prepares_a_stale_large_profile_app_in_the_background(box, monkeypatch):
+    from apk_starter import dexopt
+    from apk_starter.cli import prepare_all
+    from apk_starter.paths import Paths
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    apk = make_apk(box.tmp / "profile.apk", manifest=axml_manifest(),
+                   files={"assets/dexopt/baseline.prof": b"pro\x00010\x00"})
+    assert main(["--install", str(apk)], env=box.env) == 0
+    box.info.write_text("[Instance]\napp-commit=bbbb\n")
+    n = len(box.art())
+    prepare_all(Paths.from_env(box.env), box.env, lambda _t: None)
+    calls = [c for c in box.art()[n:] if c["prog"] == "dex2oat" and _dex(c).endswith(f"{PKG}.apk")]
+    assert [_flt(c) for c in calls] == ["speed-profile"]
+    assert calls[0]["sched_idle"] and calls[0]["profile_exists"]
+    assert dexopt.app_filter(Paths.from_env(box.env), str(Paths.from_env(box.env).apk(PKG))) == "speed-profile"

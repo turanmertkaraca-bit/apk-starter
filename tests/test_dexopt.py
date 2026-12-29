@@ -148,6 +148,54 @@ def test_large_apps_are_not_background_full_compiled(art, tmp_path, monkeypatch)
     assert dexopt.stale_installed(art.paths) == []
 
 
+def test_large_app_with_baseline_profile_gets_speed_profile(art, tmp_path, monkeypatch):
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
+                   files={"assets/dexopt/baseline.prof": b"pro\x00010\x00",
+                          "assets/dexopt/baseline.profm": b"prm\x00002\x00"})
+    loc = str(apk)
+    assert dexopt.has_baseline_profile(loc) and dexopt.preferred_filter(loc) == "speed-profile"
+    assert dexopt.background_eligible(loc)
+    dexopt.compile_app(art.paths, art.env, loc, "speed-profile", idle=True)
+    call = art.calls()[-1]
+    assert arg(call, "--compiler-filter=") == "speed-profile"
+    assert arg(call, "--profile-file=").endswith("/profile/baseline.prof")
+    assert call["profile_exists"] and call["profile_files"] == ["baseline.prof", "baseline.profm"]
+    assert call["sched_idle"]
+    assert dexopt.app_filter(art.paths, loc) == "speed-profile"
+    assert not [p for p in dexopt.cache_file(art.paths, loc).parent.iterdir() if p.is_dir()]
+    apps = art.paths.apps_dir()
+    apps.mkdir(parents=True)
+    installed = apps / "org.example.big.apk"
+    installed.write_bytes(apk.read_bytes())
+    (apps / "org.example.big.json").write_text(json.dumps({"package": "org.example.big"}))
+    dexopt.compile_app(art.paths, art.env, str(installed), "verify")
+    assert dexopt.stale_installed(art.paths) == [str(installed)]
+    dexopt.compile_app(art.paths, art.env, str(installed), "speed-profile")
+    assert dexopt.stale_installed(art.paths) == []
+
+
+def test_large_app_without_profile_stays_quick(art, tmp_path, monkeypatch):
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    loc = str(make_apk(tmp_path / "big.apk", manifest=axml_manifest()))
+    assert dexopt.preferred_filter(loc) == "verify" and not dexopt.background_eligible(loc)
+    dexopt.compile_app(art.paths, art.env, loc, "verify", idle=True)
+    assert art.calls() == []
+
+
+def test_profile_compile_waits_for_more_free_memory(art, tmp_path, monkeypatch):
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 200)
+    loc = str(make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
+                       files={"assets/dexopt/baseline.prof": b"prof"}))
+    dexopt.compile_app(art.paths, art.env, loc, "speed-profile", idle=True)
+    assert art.calls() == []
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 400)
+    dexopt.compile_app(art.paths, art.env, loc, "speed-profile", idle=True)
+    assert dexopt.app_filter(art.paths, loc) == "speed-profile"
+
+
 def test_idle_compile_waits_for_free_memory(art, tmp_path, monkeypatch):
     loc = str(make_apk(tmp_path / "demo.apk", manifest=axml_manifest()))
     monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 10)

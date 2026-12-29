@@ -29,9 +29,13 @@ def name(location: str) -> str:
 rec = os.environ.get("FAKE_ART_RECORD")
 if rec:
     check = os.environ.get("FAKE_ART_CHECK")
+    profile = next((a.split("=", 1)[1] for a in args if a.startswith("--profile-file=")), None)
     with open(rec, "a") as f:
         f.write(json.dumps({"prog": prog, "args": args, "check": check and os.path.exists(check),
-                            "sched_idle": os.sched_getscheduler(0) == getattr(os, "SCHED_IDLE", -1)}) + "\n")
+                            "sched_idle": os.sched_getscheduler(0) == getattr(os, "SCHED_IDLE", -1),
+                            "profile_exists": bool(profile and os.path.exists(profile)),
+                            "profile_files": sorted(os.listdir(os.path.dirname(profile)))
+                            if profile and os.path.isdir(os.path.dirname(profile)) else None}) + "\n")
 if os.environ.get("FAKE_ART_FAIL") == prog:
     sys.stderr.write(f"{prog}: something went wrong\n")
     sys.exit(1)

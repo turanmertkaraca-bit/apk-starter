@@ -234,16 +234,17 @@ def _stderr(text: str) -> None:
 
 def prepare_installed(paths: Paths, env: Mapping[str, str], info: ApkInfo, report: Callable[[str], None],
                       warn: Callable[[str], None], flt: str = dexopt.FULL) -> None:
-    """Install dexopt: runtime, app code and native libraries (in parallel). Small apps get FULL; big APKs only
-    QUICK (verify + JIT): their FULL compile takes minutes and hundreds of MB of RAM/swap on the tablet (see
-    dexopt.background_full_allowed). On failure the app still works: ART compiles at the start and ATL unpacks;
-    the reason is reported."""
+    """Install dexopt: runtime, app code and native libraries (in parallel). Small apps get FULL; big APKs get
+    speed-profile when they ship a baseline profile (its hot methods compiled once, no JIT at every start), else
+    only QUICK (verify + JIT): their FULL compile takes minutes and hundreds of MB of RAM/swap on the tablet (see
+    dexopt.preferred_filter). On failure the app still works: ART compiles at the start and ATL unpacks; the
+    reason is reported."""
     try:
         dexopt.ensure_runtime(paths, env, report)
         report(_("Preparing {app} for this computer…").format(app=info.label))
         apk = paths.apk(info.package)
         if flt == dexopt.FULL and not dexopt.background_full_allowed(str(apk)):
-            flt = dexopt.QUICK
+            flt = dexopt.preferred_filter(str(apk))
         _compile_and_unpack(paths, env, info.package, apk, flt)
     except (StarterError, OSError) as e:
         warn(_("{app} could not be prepared in advance: {reason}").format(app=info.label,
@@ -737,7 +738,8 @@ def _prepare_start(paths: Paths, env: Mapping[str, str], pkg: str, apk: Path,
     """Before ATL: runtime if needed (e.g. after a Flatpak update), the app with QUICK if it has no current
     code (direct start, F180), and its native libraries. No FULL compile runs while the app is opening/running:
     on the 1.9 GB tablet a background dex2oat of even a small app competes with the foreground app (games!).
-    The management window prepares stale apps when opened; explicit installs compile small apps FULL."""
+    The management window prepares stale apps when opened (FULL for small apps, speed-profile for large apps with
+    a baseline profile); explicit installs compile them the same way."""
     location = str(apk)
     dexopt.clean_stale_tmp(paths, env)
     with dexopt.urgent(paths, location):
@@ -913,15 +915,16 @@ def _compile_later(paths: Paths, env: Mapping[str, str], locations: list[str],
         else:
             import threading
             threading.Event().wait(delay)
-    eligible = [loc for loc in locations if dexopt.background_full_allowed(loc)]
+    eligible = [loc for loc in locations if dexopt.background_eligible(loc)]
     for i, loc in enumerate(eligible):
         if cancel is not None and cancel.is_set():
             return
         if Path(loc).parent == paths.apps_dir():    # an installed app: its row in the window
             working({Path(l).stem: _("Preparing…") for l in eligible[i:] if Path(l).parent == paths.apps_dir()})
-        if dexopt.app_filter(paths, loc) == dexopt.FULL:
+        target = dexopt.preferred_filter(loc)
+        if target == dexopt.QUICK or dexopt.app_filter(paths, loc) == target:
             continue
         try:
-            dexopt.compile_app(paths, env, loc, dexopt.FULL, idle=True)
+            dexopt.compile_app(paths, env, loc, target, idle=True)
         except (StarterError, OSError):
             pass                # stays QUICK (or ART's own); tried again at the next start
