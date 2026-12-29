@@ -1,5 +1,5 @@
 [wrap-git]
 directory = android_translation_layer
 url = https://github.com/turanmertkaraca-bit/android_translation_layer.git
-revision = 0207cece81654234e12d4249bcd560e1bbdd5a52
+revision = a3cdc177c7f7ed261a2b33dbf584a45cb207a47a
 depth = 1
