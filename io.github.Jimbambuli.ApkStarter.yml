@@ -177,9 +177,9 @@ modules:
     buildsystem: meson
     sources:
       - type: git
-        url: https://github.com/Jimbambuli/bionic_translation.git
+        url: https://github.com/turanmertkaraca-bit/bionic_translation.git
         branch: fix-r5
-        commit: 10f517e1581b125405e6f34ebc733b3a14bdb5df
+        commit: 72943243dd15d0f552490a762ac864ae179b685e
 
   # OpenSL ES of the ATL project, fork branch fix-r1 (OutputMix interface, PCM_EX float and play position, no pending seek without SL_IID_SEEK) (SDL2 + libsndfile from the runtime): native app libraries that open
   # libOpenSLES.so (e.g. WhatsApp's libwhatsapp.so needs slCreateEngine).
@@ -306,7 +306,7 @@ modules:
       - type: git
         url: https://github.com/turanmertkaraca-bit/android_translation_layer.git
         branch: sprint/atl-sprint-fixes
-        commit: 2c94ee4a88038971de61fd5dd27d29b2fdd8ce5f
+        commit: 2a5a1950670a3babe95e1d9fe2dfa0b28c5d58b1
 
   # atl-doctor (public, fixed commit): JVMTI agent and trace counter for Log/Debug, its Python package for the
   # Debug recorder and packer (`atl-doctor pack`), and the stub list of exactly this ATL (for stub hits). The whole
@@ -331,7 +331,7 @@ modules:
         commit: 4a7598ce4ce571ffe7a2599ccacdeaab067e28d0
       - type: git
         url: https://github.com/turanmertkaraca-bit/android_translation_layer.git
-        commit: 2c94ee4a88038971de61fd5dd27d29b2fdd8ce5f
+        commit: 2a5a1950670a3babe95e1d9fe2dfa0b28c5d58b1
         dest: atl-src
 
   - name: apk-starter
