@@ -120,6 +120,148 @@ def test_start_passes_args_and_remembers_size(box):
     assert a[a.index("-w") + 1] == "800"
 
 
+class _FakeSplashProc:
+    def __init__(self, ready: Path, stubborn: bool = False):
+        self.ready = ready
+        self.stubborn = stubborn
+        self.returncode = None
+        self.waits = []
+        self.terminated = False
+        self.killed = False
+        self.ready_when_waited = None
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if self.ready_when_waited is None:
+            self.ready_when_waited = self.ready.exists()
+        if self.returncode is not None:
+            return self.returncode
+        if self.stubborn:
+            raise subprocess.TimeoutExpired("splash", timeout)
+        self.returncode = 0
+        return 0
+
+    def terminate(self):
+        self.terminated = True
+        if not self.stubborn:
+            self.returncode = -15
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+
+
+def _fake_splash_popen(monkeypatch, *, stubborn=False):
+    """Intercept only the splash helper's Popen; the fake ATL still runs for real."""
+    real = subprocess.Popen
+    seen = []
+
+    def popen(cmd, **kw):
+        if isinstance(cmd, (list, tuple)) and len(cmd) > 1 and str(cmd[1]).endswith("splash.py"):
+            args = list(cmd)
+            ready = Path(args[args.index("--ready-file") + 1])
+            proc = _FakeSplashProc(ready, stubborn=stubborn)
+            seen.append(types.SimpleNamespace(cmd=args, kw=kw, proc=proc,
+                                              ready_existed_at_spawn=ready.exists()))
+            return proc
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    return seen
+
+
+def test_start_with_display_shows_splash_until_atl_maps(box, monkeypatch):
+    from apk_starter import cli
+    assert main(["--install", str(box.apk)], env=box.env) == 0
+    stale = box.tmp / "cache" / "apk-starter" / "splash" / f"{os.getpid()}-{PKG}.ready"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("old")
+    seen = _fake_splash_popen(monkeypatch)
+    env = {**box.env, "WAYLAND_DISPLAY": "wayland-0"}
+    assert main([PKG], env=env) == 0
+    assert len(seen) == 1
+    call = seen[0]
+    cmd = call.cmd
+    ready = stale
+    assert cmd[:2] == [sys.executable, str(Path(cli.__file__).with_name("splash.py"))]
+    assert cmd[cmd.index("--icon") + 1] == str(box.data / "apps" / f"{PKG}.png")
+    assert cmd[cmd.index("--label") + 1] == "Demo"
+    assert cmd[cmd.index("--ready-file") + 1] == str(ready)
+    assert cmd[cmd.index("--timeout") + 1] == "30.0"
+    assert call.ready_existed_at_spawn is False             # the stale file is removed first
+    assert call.kw["env"] is env                            # the starter's env, without ATL's LD_LIBRARY_PATH
+    assert "LD_LIBRARY_PATH" not in call.kw["env"]
+    assert "ATL_UGLY_ENABLE_WEBVIEW" not in call.kw["env"]
+    assert "ATL_READY_FILE" not in call.kw["env"]
+    assert call.kw["stdin"] is subprocess.DEVNULL and call.kw["stdout"] is subprocess.DEVNULL
+    assert call.kw["stderr"] is subprocess.DEVNULL
+    assert json.loads(box.record.read_text())["ready_file"] == str(ready)
+    assert call.proc.ready_when_waited is True              # cleanup touches the ready file so the helper ends
+    assert not call.proc.terminated and not call.proc.killed
+    assert not ready.exists() and not ready.parent.exists()
+
+
+def test_start_without_display_starts_no_splash(box, monkeypatch):
+    assert main(["--install", str(box.apk)], env=box.env) == 0
+    seen = _fake_splash_popen(monkeypatch)
+    assert main([PKG], env=box.env) == 0
+    assert seen == []
+    assert json.loads(box.record.read_text())["ready_file"] is None
+    assert not (box.tmp / "cache" / "apk-starter" / "splash").exists()
+
+
+def test_start_keeps_gui_provided_ready_file(box, monkeypatch):
+    assert main(["--install", str(box.apk)], env=box.env) == 0
+    seen = _fake_splash_popen(monkeypatch)
+    gui_ready = box.tmp / "gui.ready"
+    gui_ready.write_text("keep")
+    env = {**box.env, "WAYLAND_DISPLAY": "wayland-0", "ATL_READY_FILE": str(gui_ready)}
+    assert main([PKG], env=env) == 0
+    assert seen == []
+    assert json.loads(box.record.read_text())["ready_file"] == str(gui_ready)
+    assert gui_ready.read_text() == "keep"
+
+
+def test_no_splash_env_disables_splash(box, monkeypatch):
+    assert main(["--install", str(box.apk)], env=box.env) == 0
+    seen = _fake_splash_popen(monkeypatch)
+    env = {**box.env, "DISPLAY": ":0", "APK_STARTER_NO_SPLASH": "1"}
+    assert main([PKG], env=env) == 0
+    assert seen == []
+    assert json.loads(box.record.read_text())["ready_file"] is None
+
+
+def test_debug_start_with_display_starts_no_splash(box, monkeypatch):
+    from apk_starter import cli
+    assert main(["--install", str(box.apk)], env=box.env) == 0
+    seen = _fake_splash_popen(monkeypatch)
+    child_envs = []
+    monkeypatch.setattr(cli.diag, "record_restarting",
+                        lambda paths, cmd, env, out, pkg, shots: child_envs.append(dict(env)) or 0)
+    monkeypatch.setattr(cli.diag, "pack", lambda paths, folder, full=False: None)
+    monkeypatch.setattr(cli.diag, "prune", lambda paths, pkg: None)
+    env = {**box.env, "WAYLAND_DISPLAY": "wayland-0"}
+    assert main([f"--debug={box.tmp / 'rec'}", PKG], env=env) == 0
+    assert seen == []
+    assert len(child_envs) == 1 and "ATL_READY_FILE" not in child_envs[0]
+
+
+def test_splash_is_terminated_and_cleaned_up_when_atl_ends_before_mapping(box, monkeypatch):
+    assert main(["--install", str(box.apk)], env=box.env) == 0
+    seen = _fake_splash_popen(monkeypatch, stubborn=True)
+    env = {**box.env, "DISPLAY": ":99"}
+    assert main([PKG], env=env) == 0
+    assert len(seen) == 1
+    call = seen[0]
+    ready = Path(call.cmd[call.cmd.index("--ready-file") + 1])
+    assert call.proc.ready_when_waited is True
+    assert call.proc.terminated and call.proc.killed and len(call.proc.waits) == 3
+    assert not ready.exists() and not ready.parent.exists()
+
+
 def test_install_list_remove_purge(box, capsys):
     assert main(["--install", str(box.apk)], env=box.env) == 0
     assert box.calls == [("install", PKG, "Demo", DEFAULT_ICON)]

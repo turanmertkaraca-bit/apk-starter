@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from datetime import datetime
@@ -43,6 +44,8 @@ RUN_REF = f"{APP_ID}//{_PROFILE}" if PROFILE_RE.fullmatch(_PROFILE) else APP_ID 
 MENU_ENTRIES = RUN_REF == APP_ID
 VALUE_OPTIONS = ("--sdk", "--size", "--uri", "--install", "--install-request", "--remove", "--uninstall-request", "--details")
 DISPLAY_VARS = ("WAYLAND_DISPLAY", "DISPLAY")
+SPLASH_TIMEOUT_S = 30.0
+NO_SPLASH_ENV = "APK_STARTER_NO_SPLASH"
 
 
 def __getattr__(name):
@@ -630,6 +633,82 @@ def _main(argv: list[str], env: Mapping[str, str]) -> int:
     return _start(paths, args, level, target, tail, env)
 
 
+class _Splash:
+    """The splash helper of one start. close() tells it to end (ready file), waits briefly, terminates it if
+    needed and removes the temporary ready file."""
+
+    def __init__(self, ready: Path, proc: subprocess.Popen):
+        self.ready = ready
+        self.proc = proc
+        self._closed = False
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with contextlib.suppress(OSError):
+            self.ready.touch(exist_ok=True)
+        proc = self.proc
+        try:
+            running = proc.poll() is None
+        except Exception:
+            running = False
+        if running:
+            try:
+                proc.wait(timeout=0.3)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=0.3)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        with contextlib.suppress(OSError):
+            self.ready.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            self.ready.parent.rmdir()
+
+
+def _env_truthy(env: Mapping[str, str], name: str) -> bool:
+    return env.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _start_splash(paths: Paths, env: Mapping[str, str], info: ApkInfo,
+                  child_env: MutableMapping[str, str]) -> _Splash | None:
+    """Show the splash while ATL boots (desktop/CLI start on a display). GUI starts already pass ATL_READY_FILE
+    (the window shows «Starting…» in the app row), so they keep their path and get no second splash."""
+    if env.get("ATL_READY_FILE") or not any(env.get(v) for v in DISPLAY_VARS) \
+            or _env_truthy(env, NO_SPLASH_ENV):
+        return None
+    ready = paths.cache_home / "apk-starter" / "splash" / f"{os.getpid()}-{info.package}.ready"
+    try:
+        ready.unlink(missing_ok=True)
+        ready.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    cmd = [sys.executable, str(Path(__file__).with_name("splash.py")),
+           "--icon", str(paths.icon(info.package)),
+           "--label", info.label or info.package,
+           "--ready-file", str(ready),
+           "--timeout", str(SPLASH_TIMEOUT_S)]
+    try:                                            # the starter's own env: the helper needs no ATL libraries
+        proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+    except (OSError, ValueError):
+        with contextlib.suppress(OSError):
+            ready.unlink(missing_ok=True)
+        return None
+    child_env["ATL_READY_FILE"] = str(ready)
+    return _Splash(ready, proc)
+
+
 def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[str],
            env: Mapping[str, str]) -> int:
     target, atl_args = tail[0], tail[1:]
@@ -708,7 +787,10 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
         with contextlib.suppress(OSError):
             paths.started(info.package).touch()
     ended: dict = {}
+    splash: _Splash | None = None
     try:
+        if debug_dir is None:                       # normal CLI/desktop start, not a Debug recording
+            splash = _start_splash(paths, env, info, child_env)
         if debug_dir is not None:
             rc = diag.record_restarting(paths, cmd, child_env, debug_dir, info.package,
                                         shots=level == "debug-full")
@@ -725,6 +807,8 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
         _tell_crash(env, info.label, rc, ended.get("gpu_lost", False))
         return rc
     finally:
+        if splash is not None:
+            splash.close()
         if debug_dir is not None:                   # one archive, as soon as the app has ended
             try:
                 diag.pack(paths, debug_dir, full=level == "debug-full")
