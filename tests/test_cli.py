@@ -1159,6 +1159,44 @@ def test_installing_a_large_app_with_baseline_profile_uses_speed_profile(box, mo
     assert app_calls[0]["profile_exists"]
 
 
+def test_start_learns_a_runtime_profile_and_compiles_it_idle_after_exit(box, monkeypatch, capsys):
+    import hashlib
+    from apk_starter.paths import Paths
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    baseline = b"pro\x00010\x00baseline"
+    apk = make_apk(box.tmp / "profile.apk", manifest=axml_manifest(),
+                   files={"assets/dexopt/baseline.prof": baseline})
+    assert main(["--install", str(apk)], env=box.env) == 0
+    capsys.readouterr()
+    paths = Paths.from_env(box.env)
+    loc = str(paths.apk(PKG))
+    rp = dexopt.runtime_profile_path(paths, loc)
+    assert main([PKG], env=box.env) == 0
+    rec = json.loads(box.record.read_text())
+    assert rec["profile_path"] == str(rp)
+    argv = rec["argv"]
+    assert "-Xjitsaveprofilinginfo" in argv and "-Xps-min-save-period-ms:15000" in argv
+    assert argv[argv.index("-Xjitsaveprofilinginfo") - 1] == "-X"
+    assert rp.read_bytes() == baseline
+    assert "Preparing" not in capsys.readouterr().err      # seeded baseline, nothing learned: no recompile
+    # ProfileSaver records what the session used: the next start leaves a changed profile, compiled after exit
+    rp.write_bytes(b"pro\x00010\x00baseline+used")
+    n = len(box.art())
+    assert main([PKG], env=box.env) == 0
+    calls = [c for c in box.art()[n:] if c["prog"] == "dex2oat"]
+    assert len(calls) == 1
+    assert "--compiler-filter=speed-profile" in calls[0]["args"]
+    assert calls[0]["sched_idle"] and calls[0]["profile_sha256"] == hashlib.sha256(b"pro\x00010\x00baseline+used").hexdigest()
+    assert not dexopt.profile_stale(paths, loc)
+    assert "Preparing apps for this computer" in capsys.readouterr().err
+    # an app compiled FULL (small) has no profile saver and gets no profile path
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 1 << 30)
+    assert main([PKG], env=box.env) == 0
+    rec = json.loads(box.record.read_text())
+    assert rec["profile_path"] is None and "-Xjitsaveprofilinginfo" not in rec["argv"]
+
+
 def test_window_rebuild_prepares_a_stale_large_profile_app_in_the_background(box, monkeypatch):
     from apk_starter import dexopt
     from apk_starter.cli import prepare_all

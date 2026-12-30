@@ -102,3 +102,18 @@ def test_mouse_as_touch_of_the_app_reaches_atl(tmp_path):
     save_settings(p.settings(), Settings().with_app("org.a", mouse_as_touch=True))
     assert build_env(p, "org.a", {})["ATL_MOUSE_AS_TOUCH"] == "1"
     assert "ATL_MOUSE_AS_TOUCH" not in build_env(p, "org.b", {"ATL_MOUSE_AS_TOUCH": "1"})
+
+
+def test_command_and_env_with_profile(tmp_path):
+    p = Paths(tmp_path / "d", tmp_path / "c", Path("/app"))
+    profile = tmp_path / "cache" / "profiles" / "app.prof"
+    cmd = build_command(p, Path("/a/org.example.demo.apk"), size=(1200, 850), sdk=34, atl_args=["-X", "-v"],
+                        app_id="a.b", profile=profile)
+    i = cmd.index("-Xjitsaveprofilinginfo")
+    assert cmd[i - 1] == "-X" and "-Xps-min-save-period-ms:15000" in cmd
+    assert "-Xps-min-methods-to-save:1" in cmd and "-Xps-min-classes-to-save:1" in cmd
+    assert cmd[cmd.index("-Xjitsaveprofilinginfo") + 1] == "-X"
+    assert cmd[-2:] == ["-X", "-v"]
+    env = build_env(p, "org.example.demo", {"ATL_PROFILE_PATH": "/leak"}, profile=profile)
+    assert env["ATL_PROFILE_PATH"] == str(profile)
+    assert "ATL_PROFILE_PATH" not in build_env(p, "org.example.demo", {"ATL_PROFILE_PATH": "/leak"})

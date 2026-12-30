@@ -20,6 +20,7 @@ if rec:
                    "installed_apks": os.environ.get("ATL_INSTALLED_APKS_DIR"),
                    "install_command": os.environ.get("ATL_INSTALL_COMMAND"),
                    "launch_command": os.environ.get("ATL_LAUNCH_COMMAND"),
+                   "profile_path": os.environ.get("ATL_PROFILE_PATH"),
                    "ready_file": os.environ.get("ATL_READY_FILE")}, f)
 for a in sys.argv[1:]:
     if a.startswith("-agentpath:"):

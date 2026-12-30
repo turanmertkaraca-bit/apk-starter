@@ -77,8 +77,18 @@ def prepare_apk(paths: Paths, info: ApkInfo) -> Path:
     return link
 
 
+# ART's ProfileSaver: -Xjitsaveprofilinginfo starts it (it also needs VMRuntime.registerAppInfo() with the
+# profile path and the app's dex paths, which ATL does when ATL_PROFILE_PATH is set). Save sooner than the
+# default 40 s (so a short session still records its hot methods), and save when anything new was observed.
+PROFILE_ART_ARGS = ("-X", "-Xjitsaveprofilinginfo",
+                    "-X", "-Xps-min-save-period-ms:15000",
+                    "-X", "-Xps-min-methods-to-save:1",
+                    "-X", "-Xps-min-classes-to-save:1")
+
+
 def build_command(paths: Paths, apk_path: Path, *, size: tuple[int, int], sdk: int | None,
-                  atl_args: list[str], app_id: str, splits: list[Path] = ()) -> list[str]:
+                  atl_args: list[str], app_id: str, splits: list[Path] = (),
+                  profile: Path | None = None) -> list[str]:
     # the configuration parts of a split APK after the base: ATL loads them like Android's splitSourceDirs
     cmd = [ATL_BIN, str(apk_path), *map(str, splits), "-w", str(size[0]), "-h", str(size[1])]
     if sdk is not None:
@@ -91,14 +101,19 @@ def build_command(paths: Paths, apk_path: Path, *, size: tuple[int, int], sdk: i
                 "-X", "-Djavax.net.ssl.trustStoreType=AndroidCAStore"]
     else:
         cmd += ["-X", f"-Djavax.net.ssl.trustStore={paths.cacerts()}"]
+    if profile is not None:
+        cmd += list(PROFILE_ART_ARGS)
     return cmd + atl_args
 
 
-def build_env(paths: Paths, pkg: str, base: Mapping[str, str]) -> dict[str, str]:
+def build_env(paths: Paths, pkg: str, base: Mapping[str, str], profile: Path | None = None) -> dict[str, str]:
     env = dict(base)
     data = paths.data(pkg)
     data.mkdir(parents=True, exist_ok=True)
     env["ANDROID_APP_DATA_DIR"] = str(data)
+    env.pop("ATL_PROFILE_PATH", None)
+    if profile is not None:                         # ATL registers it with VMRuntime.registerAppInfo() for ProfileSaver
+        env["ATL_PROFILE_PATH"] = str(profile)
     microg.link_into(paths, pkg)                    # microG: Play Services for every app
     env["ATL_UGLY_ENABLE_WEBVIEW"] = "1"
     # CasperOS sets GSK_RENDERER=ngl in /etc/environment; GTK 4.24 renamed that renderer to gl and warns on

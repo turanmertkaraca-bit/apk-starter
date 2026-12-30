@@ -769,9 +769,6 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
     else:
         parts = []
     app_id = f"{ENTRY_PREFIX}.{info.package}"
-    cmd = build_command(paths, apk_path, size=size, sdk=sdk_for(info, args.sdk if args.sdk is not None else mine.sdk), atl_args=atl_args,
-                        app_id=app_id, splits=parts)
-    child_env = build_env(paths, info.package, env)
     if info.gecko_gpu:                              # Firefox & Co.: pages only without Gecko's GPU process
         from . import gecko
         try:
@@ -783,6 +780,14 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
     uses_gms = info.uses_gms or info.package in ("com.google.android.gms", "com.google.android.gsf",
                                                    "com.android.vending")
     _prepare_start(paths, env, info.package, apk_path, prepare_microg=uses_gms)
+    profile: Path | None = None
+    try:                                            # after preparation: an APK update drops the old profile first
+        profile = dexopt.launch_profile(paths, str(apk_path))
+    except (StarterError, OSError):
+        profile = None
+    cmd = build_command(paths, apk_path, size=size, sdk=sdk_for(info, args.sdk if args.sdk is not None else mine.sdk), atl_args=atl_args,
+                        app_id=app_id, splits=parts, profile=profile)
+    child_env = build_env(paths, info.package, env, profile=profile)
     if paths.meta(info.package).is_file():         # «last started» in the window
         with contextlib.suppress(OSError):
             paths.started(info.package).touch()
@@ -815,6 +820,20 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
             except StarterError as e:               # the folder stays
                 _stderr(str(e))
             diag.prune(paths, info.package)
+        elif profile is not None:                   # idle background dexopt with what ProfileSaver learned
+            _learn_profile(paths, env, str(apk_path))
+
+
+def _learn_profile(paths: Paths, env: Mapping[str, str], location: str) -> None:
+    """Fold a newly learned runtime profile into the app's speed-profile code after the app ended (idle
+    priority, pauses whenever an app starts, at most every LEARN_PROFILE_MIN_INTERVAL_S after the first)."""
+    try:
+        if not dexopt.profile_learning_due(paths, location):
+            return
+        _stderr(_("Preparing apps for this computer…"))
+        dexopt.compile_app(paths, env, location, dexopt.PROFILE, idle=True)
+    except (StarterError, OSError):
+        pass
 
 
 def _prepare_start(paths: Paths, env: Mapping[str, str], pkg: str, apk: Path,
@@ -1006,7 +1025,8 @@ def _compile_later(paths: Paths, env: Mapping[str, str], locations: list[str],
         if Path(loc).parent == paths.apps_dir():    # an installed app: its row in the window
             working({Path(l).stem: _("Preparing…") for l in eligible[i:] if Path(l).parent == paths.apps_dir()})
         target = dexopt.preferred_filter(loc)
-        if target == dexopt.QUICK or dexopt.app_filter(paths, loc) == target:
+        if target == dexopt.QUICK or (dexopt.app_filter(paths, loc) == target
+                                      and not (target == dexopt.PROFILE and dexopt.profile_stale(paths, loc))):
             continue
         try:
             dexopt.compile_app(paths, env, loc, target, idle=True)
