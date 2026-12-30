@@ -326,9 +326,26 @@ def _failure(proc) -> str:
     return lines[-1].strip() if lines else f"exit {proc.returncode}"
 
 
-def _extract_profile(location: str, dest: Path) -> Path | None:
-    """Write the APK's embedded baseline profile (and its metadata, if present) into `dest` for dex2oat's
-    --profile-file, which reads the companion .profm next to it. None if the APK has no readable profile."""
+def runtime_profile_path(paths: Paths, location: str) -> Path:
+    """The profile recorded by ART's ProfileSaver for this APK (same cache-file key as its odex), if collected."""
+    return (paths.cache_home / "apk-starter" / "profiles" /
+            (cache_file(paths, location).name + ".prof"))
+
+
+def _extract_profile(location: str, dest: Path, runtime_profile: Path | None = None) -> Path | None:
+    """Write a profile into `dest` for dex2oat's --profile-file. A runtime profile recorded by ART's
+    ProfileSaver (runtime_profile_path()) takes precedence over the embedded baseline profile: it covers the
+    methods actually hot in use. Otherwise extract the APK's embedded baseline profile (and its metadata, if
+    present), which dex2oat reads next to it. None if the APK has no readable profile."""
+    if runtime_profile is not None:
+        try:
+            if runtime_profile.is_file() and runtime_profile.stat().st_size > 0:
+                dest.mkdir(parents=True, exist_ok=True)
+                target = dest / "baseline.prof"
+                shutil.copyfile(runtime_profile, target)
+                return target
+        except OSError:
+            pass
     try:
         with zipfile.ZipFile(location) as z:
             names = set(z.namelist())
@@ -363,7 +380,7 @@ def _dex2oat(paths: Paths, env: Mapping[str, str], location: str, context: str, 
                 f"--boot-image={boot_image(paths)}", f"--class-loader-context={context}",
                 f"--compiler-filter={flt}"]
         if flt == PROFILE:
-            profile = _extract_profile(location, tmp / "profile")
+            profile = _extract_profile(location, tmp / "profile", runtime_profile_path(paths, location))
             if profile is None:
                 raise DexoptError(_("no baseline profile in {file}").format(file=location))
             args.append(f"--profile-file={profile}")

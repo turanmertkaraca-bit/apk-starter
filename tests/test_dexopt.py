@@ -470,3 +470,35 @@ def test_native_libraries_of_the_abi_atl_picks_with_the_bridge(art, tmp_path, mo
     lib = art.paths.data(PKG) / f"{PKG}.apk_" / "lib"
     assert (lib / "libfoo.so").read_bytes() == expected
     assert not (lib / "lib0.so").exists()                                          # nothing of the other ABI
+
+
+def test_runtime_profile_overrides_embedded_baseline_profile(art, tmp_path, monkeypatch):
+    import hashlib
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
+                   files={"assets/dexopt/baseline.prof": b"embedded-baseline"})
+    loc = str(apk)
+    rp = dexopt.runtime_profile_path(art.paths, loc)
+    rp.parent.mkdir(parents=True)
+    rp.write_bytes(b"runtime-profile-hot-methods")
+    dexopt.compile_app(art.paths, art.env, loc, "speed-profile", idle=True)
+    call = art.calls()[-1]
+    assert arg(call, "--profile-file=").endswith("/profile/baseline.prof")
+    assert call["profile_files"] == ["baseline.prof"]
+    assert call["profile_sha256"] == hashlib.sha256(b"runtime-profile-hot-methods").hexdigest()
+    assert dexopt.app_filter(art.paths, loc) == "speed-profile"
+
+
+def test_empty_runtime_profile_falls_back_to_embedded_baseline_profile(art, tmp_path, monkeypatch):
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
+                   files={"assets/dexopt/baseline.prof": b"pro\x00010\x00"})
+    loc = str(apk)
+    rp = dexopt.runtime_profile_path(art.paths, loc)
+    rp.parent.mkdir(parents=True)
+    rp.write_bytes(b"")
+    dexopt.compile_app(art.paths, art.env, loc, "speed-profile", idle=True)
+    call = art.calls()[-1]
+    assert call["profile_files"] == ["baseline.prof"]
