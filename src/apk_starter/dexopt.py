@@ -276,8 +276,9 @@ def _urgent_dir(paths: Paths) -> Path:
 
 @contextlib.contextmanager
 def urgent(paths: Paths, location: str) -> Iterator[None]:
-    """The app at `location` is being started: every other compile (also of other Flatpak instances, which
-    see each other only through files) is paused while this is held, and goes on afterwards."""
+    """The app at `location` is being started or is running: every idle background compile (also of other
+    Flatpak instances, which see each other only through files) is paused while this is held, and goes on
+    afterwards. A start's own urgent compile (is_urgent) is not paused by it."""
     with _flock(_urgent_dir(paths) / (cache_file(paths, location).name + ".lock"), blocking=False):
         yield
 

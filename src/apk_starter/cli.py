@@ -779,36 +779,40 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
         remember_size(paths, info.package, size)
     uses_gms = info.uses_gms or info.package in ("com.google.android.gms", "com.google.android.gsf",
                                                    "com.android.vending")
-    _prepare_start(paths, env, info.package, apk_path, prepare_microg=uses_gms)
-    profile: Path | None = None
-    try:                                            # after preparation: an APK update drops the old profile first
-        profile = dexopt.launch_profile(paths, str(apk_path))
-    except (StarterError, OSError):
-        profile = None
-    cmd = build_command(paths, apk_path, size=size, sdk=sdk_for(info, args.sdk if args.sdk is not None else mine.sdk), atl_args=atl_args,
-                        app_id=app_id, splits=parts, profile=profile)
-    child_env = build_env(paths, info.package, env, profile=profile)
-    if paths.meta(info.package).is_file():         # «last started» in the window
-        with contextlib.suppress(OSError):
-            paths.started(info.package).touch()
     ended: dict = {}
     splash: _Splash | None = None
+    profile: Path | None = None
     try:
-        if debug_dir is None:                       # normal CLI/desktop start, not a Debug recording
-            splash = _start_splash(paths, env, info, child_env)
-        if debug_dir is not None:
-            rc = diag.record_restarting(paths, cmd, child_env, debug_dir, info.package,
-                                        shots=level == "debug-full")
-        else:
-            isolated = False
-            if env.get("APK_STARTER_ISOLATION") == "1":
-                from . import isolation
-                if isolation.enabled(env):          # a sandbox of its own, as Android's user ID per app
-                    with isolation.Sandbox(paths, info.package, app_id, env) as sandbox:
-                        rc = run_atl(sandbox.command(cmd, child_env), dict(env), None, {}, ended)
-                    isolated = True
-            if not isolated:
-                rc = run_atl(cmd, child_env, None, {}, ended)
+        # Hold the urgent mark for the whole app run, not only its preparation: while an Android app is open
+        # on the low-RAM tablet no background dex2oat competes with it (running idle compiles are SIGSTOPped
+        # and resume after it closes).
+        with dexopt.urgent(paths, str(apk_path)):
+            _prepare_start(paths, env, info.package, apk_path, prepare_microg=uses_gms)
+            try:                                    # after preparation: an APK update drops the old profile first
+                profile = dexopt.launch_profile(paths, str(apk_path))
+            except (StarterError, OSError):
+                profile = None
+            cmd = build_command(paths, apk_path, size=size, sdk=sdk_for(info, args.sdk if args.sdk is not None else mine.sdk), atl_args=atl_args,
+                                app_id=app_id, splits=parts, profile=profile)
+            child_env = build_env(paths, info.package, env, profile=profile)
+            if paths.meta(info.package).is_file():  # «last started» in the window
+                with contextlib.suppress(OSError):
+                    paths.started(info.package).touch()
+            if debug_dir is None:                   # normal CLI/desktop start, not a Debug recording
+                splash = _start_splash(paths, env, info, child_env)
+            if debug_dir is not None:
+                rc = diag.record_restarting(paths, cmd, child_env, debug_dir, info.package,
+                                            shots=level == "debug-full")
+            else:
+                isolated = False
+                if env.get("APK_STARTER_ISOLATION") == "1":
+                    from . import isolation
+                    if isolation.enabled(env):      # a sandbox of its own, as Android's user ID per app
+                        with isolation.Sandbox(paths, info.package, app_id, env) as sandbox:
+                            rc = run_atl(sandbox.command(cmd, child_env), dict(env), None, {}, ended)
+                        isolated = True
+                if not isolated:
+                    rc = run_atl(cmd, child_env, None, {}, ended)
         _tell_crash(env, info.label, rc, ended.get("gpu_lost", False))
         return rc
     finally:
