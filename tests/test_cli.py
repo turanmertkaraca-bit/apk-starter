@@ -1190,9 +1190,9 @@ def test_start_learns_a_runtime_profile_and_compiles_it_idle_after_exit(box, mon
     assert calls[0]["sched_idle"] and calls[0]["profile_sha256"] == hashlib.sha256(b"pro\x00010\x00baseline+used").hexdigest()
     assert not dexopt.profile_stale(paths, loc)
     assert "Preparing apps for this computer" in capsys.readouterr().err
-    # an app compiled FULL (small) has no profile saver and gets no profile path
-    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 1 << 30)
-    assert main([PKG], env=box.env) == 0
+    # an app without a baseline profile gets no profile path and no ProfileSaver arguments
+    plain = make_apk(box.tmp / "plain.apk", manifest=axml_manifest(package="org.example.plain"))
+    assert main(["--size", "800x600", str(plain)], env=box.env) == 0
     rec = json.loads(box.record.read_text())
     assert rec["profile_path"] is None and "-Xjitsaveprofilinginfo" not in rec["argv"]
 

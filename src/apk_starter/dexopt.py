@@ -389,12 +389,14 @@ def launch_profile(paths: Paths, location: str) -> Path | None:
     Large apps with an embedded baseline profile start from a copy of that baseline, so ProfileSaver has a
     valid file from the APK's hot methods and only adds what is actually used; the file then accumulates
     across starts (and is folded into the compiled code, see profile_stale())."""
-    if preferred_filter(location) != PROFILE:
-        return None
     _drop_stale_profile(paths, location)
     path = runtime_profile_path(paths, location)
     if _profile_id(path) is not None:
+        # Fast path: already profile-managed. Parsing a 177 MB APK's 17k zip entries in Python inside the
+        # Flatpak takes ~1.1 s on the tablet, too much to add to every start just to look for the baseline.
         return path
+    if preferred_filter(location) != PROFILE:
+        return None
     data = _baseline_bytes(location)
     if data is None:
         return None
@@ -465,7 +467,7 @@ def profile_learning_due(paths: Paths, location: str) -> bool:
     """Whether an idle compile should fold a newly learned runtime profile into the app's compiled code now:
     right away for the first learned profile after the baseline compile, then at most every
     LEARN_PROFILE_MIN_INTERVAL_S."""
-    if preferred_filter(location) != PROFILE or not profile_stale(paths, location):
+    if not profile_stale(paths, location):        # also checks the state is a current speed-profile compile
         return False
     try:
         state = json.loads(_state_file(paths, location).read_text(encoding="utf-8"))

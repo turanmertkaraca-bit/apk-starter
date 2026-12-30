@@ -602,3 +602,27 @@ def test_corrupt_runtime_profile_falls_back_to_embedded_baseline(art, tmp_path, 
     rp.write_bytes(b"garbage")
     dexopt.compile_app(art.paths, art.env, loc, "speed-profile")
     assert art.calls()[-1]["profile_sha256"] == hashlib.sha256(b"pro\x00010\x00baseline").hexdigest()
+
+
+def test_profile_fast_paths_do_not_open_the_apk_zip(art, tmp_path, monkeypatch):
+    """With an existing runtime profile neither launch_profile() nor profile_learning_due() may read the
+    177 MB APK (parsing its 17k zip central directory entries costs ~1.1 s inside the Flatpak on the tablet)."""
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
+                   files={"assets/dexopt/baseline.prof": b"pro\x00010\x00baseline"})
+    loc = str(apk)
+    rp = dexopt.launch_profile(art.paths, loc)             # seeds once (opens the APK)
+    assert rp is not None
+    dexopt.compile_app(art.paths, art.env, loc, "speed-profile")
+    rp.write_bytes(b"pro\x00010\x00learned")
+    real, real_baseline = dexopt.preferred_filter, dexopt.has_baseline_profile
+    monkeypatch.setattr(dexopt, "preferred_filter", lambda _l: (_ for _ in ()).throw(AssertionError("zip")))
+    monkeypatch.setattr(dexopt, "has_baseline_profile", lambda _l: (_ for _ in ()).throw(AssertionError("zip")))
+    assert dexopt.launch_profile(art.paths, loc) == rp
+    assert dexopt.profile_stale(art.paths, loc)
+    assert dexopt.profile_learning_due(art.paths, loc)
+    monkeypatch.setattr(dexopt, "preferred_filter", real)
+    monkeypatch.setattr(dexopt, "has_baseline_profile", real_baseline)
+    dexopt.compile_app(art.paths, art.env, loc, "speed-profile", idle=True)
+    assert not dexopt.profile_learning_due(art.paths, loc)
