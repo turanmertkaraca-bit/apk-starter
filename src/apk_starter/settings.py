@@ -2,7 +2,6 @@
 title bar of its window, whether it always starts with Debug or Debug full (Spec 14) the permissions switched off, the Android version (SDK level) it runs as and whether the mouse acts as a finger. An old «log» value is ignored."""
 import json
 import os
-from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 # ATL_TITLEBAR: ATL's title bar with the back button (default), the desktop's, the desktop's + navigation bar
@@ -10,27 +9,71 @@ TITLEBARS = ("atl", "system", "system-navigation")
 SDK_CHOICES = (36, 35, 34)              # the Android versions to pin an app to (anything else is ignored)
 
 
-@dataclass(frozen=True)
 class AppSettings:
-    titlebar: str = "atl"
-    debug: bool = False                 # «Debug» ticked: every start of the app is recorded (archive cleaned)
-    debug_full: bool = False            # «Debug full» ticked: likewise, the archive keeps everything (it wins over debug)
-    denied: tuple[str, ...] = ()        # permission groups switched off (permissions.GROUPS)
-    sdk: int | None = None              # Android version pinned for the app; None = its targetSdk (launch.sdk_for)
-    mouse_as_touch: bool = False        # «Mouse as touch»: ATL_MOUSE_AS_TOUCH, the left button is a finger
+    """Per-app settings (immutable value; a plain class keeps `dataclasses`/`inspect` out of the start path)."""
+    __slots__ = ("titlebar", "debug", "debug_full", "denied", "sdk", "mouse_as_touch")
+
+    def __init__(self, titlebar: str = "atl", debug: bool = False, debug_full: bool = False,
+                 denied: tuple[str, ...] = (), sdk: int | None = None, mouse_as_touch: bool = False):
+        object.__setattr__(self, "titlebar", titlebar)
+        object.__setattr__(self, "debug", debug)            # «Debug» ticked: every start of the app is recorded
+        object.__setattr__(self, "debug_full", debug_full)  # «Debug full»: keeps everything (wins over debug)
+        object.__setattr__(self, "denied", denied)          # permission groups switched off (permissions.GROUPS)
+        object.__setattr__(self, "sdk", sdk)                # pinned Android version; None = targetSdk (launch.sdk_for)
+        object.__setattr__(self, "mouse_as_touch", mouse_as_touch)  # ATL_MOUSE_AS_TOUCH: the left button is a finger
+
+    def __setattr__(self, name, value):
+        raise AttributeError(f"cannot assign to field {name!r}")
+
+    def _key(self):
+        return (self.titlebar, self.debug, self.debug_full, self.denied, self.sdk, self.mouse_as_touch)
+
+    def __eq__(self, other):
+        return isinstance(other, AppSettings) and self._key() == other._key()
+
+    def __hash__(self):
+        return hash(self._key())
+
+    def __repr__(self):
+        return (f"AppSettings(titlebar={self.titlebar!r}, debug={self.debug!r}, debug_full={self.debug_full!r}, "
+                f"denied={self.denied!r}, sdk={self.sdk!r}, mouse_as_touch={self.mouse_as_touch!r})")
+
+    def replace(self, **changes):
+        return AppSettings(**{**dict(zip(self.__slots__, self._key())), **changes})
 
 
-@dataclass(frozen=True)
 class Settings:
-    apps: dict[str, AppSettings] = field(default_factory=dict)
-    default_titlebar: str = "atl"       # from the old global «Title bar from the system» (Testversion 2)
-    aurora_updates: bool = False        # the window tells the updates Aurora Store knows (notification)
+    """Settings that apply to every start of an app (immutable value)."""
+    __slots__ = ("apps", "default_titlebar", "aurora_updates")
+
+    def __init__(self, apps: dict[str, AppSettings] | None = None, default_titlebar: str = "atl",
+                 aurora_updates: bool = False):
+        object.__setattr__(self, "apps", {} if apps is None else apps)
+        object.__setattr__(self, "default_titlebar", default_titlebar)  # old global «Title bar from the system»
+        object.__setattr__(self, "aurora_updates", aurora_updates)      # the window tells Aurora Store updates
+
+    def __setattr__(self, name, value):
+        raise AttributeError(f"cannot assign to field {name!r}")
+
+    def __eq__(self, other):
+        return (isinstance(other, Settings) and self.apps == other.apps
+                and self.default_titlebar == other.default_titlebar and self.aurora_updates == other.aurora_updates)
+
+    def __repr__(self):
+        return (f"Settings(apps={self.apps!r}, default_titlebar={self.default_titlebar!r}, "
+                f"aurora_updates={self.aurora_updates!r})")
 
     def app(self, pkg: str) -> AppSettings:
         return self.apps.get(pkg, AppSettings(titlebar=self.default_titlebar))
 
+    def replace(self, **changes):
+        return Settings(apps=changes.pop("apps", self.apps),
+                        default_titlebar=changes.pop("default_titlebar", self.default_titlebar),
+                        aurora_updates=changes.pop("aurora_updates", self.aurora_updates), **changes)
+
     def with_app(self, pkg: str, **changes) -> "Settings":
-        return replace(self, apps={**self.apps, pkg: replace(self.app(pkg), **changes)})
+        return Settings(apps={**self.apps, pkg: self.app(pkg).replace(**changes)},
+                        default_titlebar=self.default_titlebar, aurora_updates=self.aurora_updates)
 
 
 def _app(d: object, default_titlebar: str) -> AppSettings:

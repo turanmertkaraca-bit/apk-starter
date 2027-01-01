@@ -35,11 +35,10 @@ def test_old_global_system_titlebar_becomes_the_default_of_every_app(tmp_path):
 
 
 def test_aurora_updates_is_off_by_default_and_remembered(tmp_path):
-    from dataclasses import replace
     from apk_starter.settings import Settings, load_settings, save_settings
     f = tmp_path / "settings.json"
     assert load_settings(f).aurora_updates is False
-    save_settings(f, replace(Settings(), aurora_updates=True))
+    save_settings(f, Settings(aurora_updates=True))
     assert load_settings(f).aurora_updates is True
 
 

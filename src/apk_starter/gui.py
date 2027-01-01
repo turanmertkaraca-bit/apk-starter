@@ -2,7 +2,6 @@
 GTK draws a simple one where the compositor wants none). List of apps on the left, details on the right.
 
 All work is done by the same functions as the command line (cli.py); this module only shows and asks."""
-import dataclasses
 import os
 import sys
 import threading
@@ -900,8 +899,8 @@ class Window(Gtk.ApplicationWindow):
 
             def updates_toggled(b: Gtk.CheckButton) -> None:
                 try:
-                    save_settings(self.paths.settings(), dataclasses.replace(load_settings(self.paths.settings()),
-                                                                             aurora_updates=b.get_active()))
+                    save_settings(self.paths.settings(),
+                                  load_settings(self.paths.settings()).replace(aurora_updates=b.get_active()))
                 except OSError as e:
                     self.alert(_("Could not save the setting"), describe_error(e))
                     return

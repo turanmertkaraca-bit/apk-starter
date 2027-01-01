@@ -2,16 +2,13 @@
 as one bundle (.apks from bundletool / SAI, .xapk from APKPure, .apkm from APKMirror, .apkx from APKPure).
 ATL loads the base first and the parts after it (class path and resources), like Android's LoadedApk with
 splitSourceDirs."""
+from __future__ import annotations
+
 import os
-import platform
 import re
-import zipfile
-import zlib
-from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from .apkinfo import BUNDLE_SUFFIXES, MAX_MANIFEST, MAX_PACKAGE, PACKAGE_RE
-from .axml import ManifestInfo, parse_manifest
 from .errors import ApkError
 from .i18n import _
 
@@ -22,7 +19,7 @@ ABI_SPLITS = {"config.armeabi": "armeabi", "config.armeabi_v7a": "armeabi-v7a", 
               "config.x86": "x86", "config.x86_64": "x86_64", "config.mips": "mips", "config.mips64": "mips64",
               "config.riscv64": "riscv64"}
 MAX_PARTS = 200
-# the Android ABI of this computer's processor (platform.machine())
+# the Android ABI of this computer's processor (os.uname().machine, like platform.machine())
 HOST_ABIS = {"x86_64": "x86_64", "aarch64": "arm64-v8a"}
 # ATL's native bridge, Digitalis (Flatpak module digitalis, only in x86_64 builds; a native build or the AppImage with
 # -Ddigitalis=true has it in its prefix), and the ABIs it runs
@@ -37,15 +34,33 @@ class IncompatibleError(ApkError):
     code = 7
 
 
-@dataclass(frozen=True)
 class SplitSet:
-    package: str
-    base: Path
-    splits: tuple[tuple[str, Path], ...]        # (split name, file), in name order
+    """Package, base APK and configuration parts (plain class: splits is imported on the start path)."""
+    __slots__ = ("package", "base", "splits")
+
+    def __init__(self, package: str, base: Path, splits: tuple[tuple[str, Path], ...]):
+        object.__setattr__(self, "package", package)
+        object.__setattr__(self, "base", base)
+        object.__setattr__(self, "splits", splits)     # (split name, file), in name order
+
+    def __setattr__(self, name, value):
+        raise AttributeError(f"cannot assign to field {name!r}")
+
+    def __eq__(self, other):
+        return isinstance(other, SplitSet) and (self.package, self.base, self.splits) == (other.package, other.base, other.splits)
+
+    def __repr__(self):
+        return f"SplitSet(package={self.package!r}, base={self.base!r}, splits={self.splits!r})"
+
+
+def _machine() -> str:
+    return os.uname().machine
 
 
 def expand(files: list[Path], tmp: Path) -> list[Path]:
     """The APK files: bundles are unpacked into tmp (only their *.apk members, flat), other files stay."""
+    import zipfile
+    import zlib
     out: list[Path] = []
     for f in files:
         f = Path(f)
@@ -83,6 +98,9 @@ def read_part(path: Path) -> tuple[str, str | None, set[str]]:
 
 def read_manifest(path: Path) -> tuple[ManifestInfo, set[str]]:
     """(manifest with a valid package and split name, ABIs of the lib/ folders)."""
+    import zipfile
+    import zlib
+    from .axml import parse_manifest
     try:
         with zipfile.ZipFile(path) as z:
             try:
@@ -145,7 +163,7 @@ def abis(s: SplitSet) -> set[str]:
 def supported_abis() -> tuple[str, ...]:
     """The ABIs this computer runs, in order, like ro.product.cpu.abilist: the processor's own, then those of the
     native bridge if it is installed."""
-    host = HOST_ABIS.get(platform.machine())
+    host = HOST_ABIS.get(_machine())
     supported = (host,) if host else ()
     if NATIVE_BRIDGE.is_file():
         supported += tuple(a for a in BRIDGED_ABIS if a not in supported)
@@ -160,7 +178,7 @@ def primary_abi(native: set[str]) -> str | None:
 
 def translated(abi: str | None) -> bool:
     """Whether native code of this ABI runs through the native bridge, not on the processor itself."""
-    return abi is not None and abi != HOST_ABIS.get(platform.machine())
+    return abi is not None and abi != HOST_ABIS.get(_machine())
 
 
 def architecture(native: set[str]) -> str:
@@ -196,7 +214,7 @@ def select(s: SplitSet, label: str) -> SplitSet:
         if native <= ABIS_32_BIT:
             raise IncompatibleError(_("{app} contains program code only for 32-bit x86 or ARM processors, which is not "
                                       "supported.").format(app=label))
-        if platform.machine() == "aarch64":
+        if _machine() == "aarch64":
             raise IncompatibleError(_("{app} contains program code only for x86 processors and does not run on this "
                                       "computer.").format(app=label))
         raise IncompatibleError(_("{app} contains program code only for ARM processors and does not run on this "

@@ -1,18 +1,14 @@
 """Command line: start an APK, install/list/remove menu entries."""
 from __future__ import annotations
 
-import argparse
 import contextlib
-import dataclasses
 import fcntl
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
-from datetime import datetime
 from pathlib import Path
 
 from .apkinfo import APK_SUFFIXES, PACKAGE_RE, ApkInfo, is_apk_file, is_bundle, read_apk_info, read_icon
@@ -134,6 +130,7 @@ def package_lock(paths: Paths, pkg: str) -> Iterator[None]:
 
 def _install_splits(paths: Paths, pkg: str, parts: tuple[tuple[str, Path], ...]) -> None:
     """The configuration parts as <pkg>.splits/split_<name>.apk; replaces the parts of an earlier install."""
+    import shutil
     dest = paths.splits_dir(pkg)
     old = dest.with_name(f"{dest.name}.{os.getpid()}.old")
     if parts:
@@ -150,12 +147,14 @@ def _install_splits(paths: Paths, pkg: str, parts: tuple[tuple[str, Path], ...])
     shutil.rmtree(old, ignore_errors=True)
 
 
-def rename_old_splits(paths: Paths, pkg: str) -> None:
+def rename_old_splits(paths: Paths, pkg: str) -> list[Path]:
     """Parts an older starter (up to 0.9.6) stored as <name>.apk get Android's name split_<name>.apk; the split name
-    comes from each part's manifest. A part that cannot be read stays as it is (ATL reports it at the start)."""
+    comes from each part's manifest. A part that cannot be read stays as it is (ATL reports it at the start).
+    Returns the installed split parts (so the caller needs no second directory scan)."""
+    parts = paths.installed_splits(pkg)
+    if not any(not f.name.startswith("split_") for f in parts):
+        return parts                        # common case: do not import splits/axml/zipfile just to do nothing
     from . import splits
-    if not any(not f.name.startswith("split_") for f in paths.installed_splits(pkg)):
-        return
     with package_lock(paths, pkg):
         for f in paths.installed_splits(pkg):
             try:
@@ -164,6 +163,7 @@ def rename_old_splits(paths: Paths, pkg: str) -> None:
                 continue
             if split is not None and f != (new := paths.split_apk(pkg, split)) and not new.exists():
                 os.replace(f, new)
+    return paths.installed_splits(pkg)
 
 
 def check_signer(paths: Paths, info: ApkInfo) -> None:
@@ -185,6 +185,7 @@ def install_app(paths: Paths, info: ApkInfo, parts: tuple[tuple[str, Path], ...]
                 installer: str | None = None) -> None:
     """`installer`: the app store that installed the app through ATL (ATL_INSTALLER_PACKAGE); ATL reports it as
     the app's installer (PackageManager.getInstallSourceInfo), as Android does. Installed by the user: none."""
+    import shutil
     dest = paths.apk(info.package)
     paths.apps_dir().mkdir(parents=True, exist_ok=True)
     if not (dest.exists() and os.path.samefile(info.path, dest)):
@@ -294,7 +295,7 @@ def read_parts(paths: Paths, files: list[Path], lang: str | None, tmp: Path) -> 
     info = read_apk_info(s.base, lang)
     chosen = splits.select(s, info.label)
     if chosen.splits:                               # an app store puts the bitmaps into the density parts
-        info = dataclasses.replace(info, icon=read_icon(s.base, [p for _n, p in chosen.splits]) or info.icon)
+        info = info.replace(icon=read_icon(s.base, [p for _n, p in chosen.splits]) or info.icon)
     return info, chosen
 
 
@@ -314,7 +315,7 @@ def install_files(paths: Paths, files: list[Path], lang: str | None, env: Mappin
     with parts_dir(paths) as tmp:
         info, parts = read_parts(paths, files, lang, Path(tmp))
         if label:
-            info = dataclasses.replace(info, label=label)
+            info = info.replace(label=label)
         if splits.translated(splits.primary_abi(splits.abis(parts))):
             report(_("{app} contains program code only for ARM processors: it runs translated, which is slower."
                      ).format(app=info.label))
@@ -330,7 +331,7 @@ def install_parts(paths: Paths, info: ApkInfo, parts: tuple[tuple[str, Path], ..
         check_signer(paths, info)
         install_app(paths, info, parts, installer)
         with contextlib.suppress(OSError):          # the first start then needs not parse the APK (F182)
-            cached_apk_info(paths, paths.apk(info.package), lang, lambda p, _l: dataclasses.replace(info, path=p))
+            cached_apk_info(paths, paths.apk(info.package), lang, lambda p, _l: info.replace(path=p))
         prepare_installed(paths, os.environ if env is None else env, info, report, warn, flt)
         if not MENU_ENTRIES:
             return info
@@ -433,6 +434,7 @@ def data_size(paths: Paths, pkg: str) -> int:
 
 
 def _delete_data(paths: Paths, pkg: str) -> None:
+    import shutil
     try:
         shutil.rmtree(paths.data(pkg), ignore_errors=False)
     except FileNotFoundError:
@@ -450,6 +452,7 @@ def clear_data(paths: Paths, pkg: str) -> None:
 
 def remove_app(paths: Paths, pkg: str, purge: bool) -> list[str]:
     """Remove the app even when the portal fails (else it could never be removed); returns warnings."""
+    import shutil
     from . import portal
     warnings = []
     with package_lock(paths, pkg):
@@ -489,9 +492,33 @@ def lang_from_env(env: Mapping[str, str]) -> str | None:
     return lang.lower() if lang.isalpha() and lang not in ("C", "POSIX") else None
 
 
-def _parser() -> argparse.ArgumentParser:
+def _terminal_columns() -> int:
+    """shutil.get_terminal_size().columns without importing shutil (argparse imports it for every formatter;
+    on a start with an interactive terminal that is ~20 ms of stdlib imports before ATL)."""
+    try:
+        columns = int(os.environ.get("COLUMNS", ""))
+        if columns > 0:
+            return columns
+    except ValueError:
+        pass
+    try:
+        return os.get_terminal_size(sys.__stdout__.fileno()).columns
+    except (OSError, ValueError, AttributeError):
+        return 80
+
+
+def _parser():
+    import argparse
+    argparse._ = _               # argparse's own strings through the cached catalog (gettext.gettext re-searches per call)
+
+    class _Formatter(argparse.HelpFormatter):
+        def __init__(self, prog, indent_increment=2, max_help_position=24, width=None):
+            if width is None:
+                width = _terminal_columns() - 2
+            super().__init__(prog, indent_increment, max_help_position, width)
+
     p = argparse.ArgumentParser(
-        prog="apk-starter", allow_abbrev=False,
+        prog="apk-starter", allow_abbrev=False, formatter_class=_Formatter,
         usage="%(prog)s [--debug[=DIR] | --debug-full[=DIR]] [--sdk N] [--size WxH] [--] [APK|PACKAGE] [ATL-ARGS...]\n"
               "       %(prog)s --install APK | --list | --remove PACKAGE [--purge] | --remove-all [--purge]\n"
               "       %(prog)s --version\n"
@@ -754,18 +781,18 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
         size = parse_size(args.size)
     else:
         size = remembered_size(paths, info.package) or DEFAULT_SIZE
-    started = datetime.now().astimezone()
-    mine = load_settings(paths.settings()).app(info.package)
+    settings = load_settings(paths.settings())
+    mine = settings.app(info.package)
     if level is None:                               # «Debug» / «Debug full» ticked for this app in the window: every start
         level = "debug-full" if mine.debug_full else "debug" if mine.debug else None
     debug_dir = None
     if level is not None:                           # a normal start writes no log
+        from datetime import datetime
         from . import diag
-        debug_dir = into or diag.default_debug_dir(paths, info.package, started)
+        debug_dir = into or diag.default_debug_dir(paths, info.package, datetime.now().astimezone())
     apk_path = prepare_apk(paths, info)
     if apk_path == paths.apk(info.package):
-        rename_old_splits(paths, info.package)
-        parts = paths.installed_splits(info.package)
+        parts = rename_old_splits(paths, info.package)
     else:
         parts = []
     app_id = f"{ENTRY_PREFIX}.{info.package}"
@@ -788,7 +815,8 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
         # on the low-RAM tablet no background dex2oat competes with it (running idle compiles are SIGSTOPped
         # and resume after it closes).
         with dexopt.urgent(paths, str(apk_path)):
-            _prepare_start(paths, env, info.package, apk_path, prepare_microg=uses_gms)
+            natives_skip = _prepare_start(paths, env, info.package, apk_path, prepare_microg=uses_gms,
+                                          urgent_held=True)
             try:                                    # after preparation: an APK update drops the old profile first
                 profile = dexopt.launch_profile(paths, str(apk_path))
             except (StarterError, OSError):
@@ -801,7 +829,8 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
             cmd = build_command(paths, apk_path, size=size, sdk=sdk_for(info, args.sdk if args.sdk is not None else mine.sdk), atl_args=atl_args,
                                 app_id=app_id, splits=parts, profile=profile,
                                 profile_args=bool(microg_profiles))
-            child_env = build_env(paths, info.package, env, profile=profile)
+            child_env = build_env(paths, info.package, env, profile=profile, settings=settings,
+                                  skip_natives=natives_skip if apk_path == paths.apk(info.package) else None)
             if paths.meta(info.package).is_file():  # «last started» in the window
                 with contextlib.suppress(OSError):
                     paths.started(info.package).touch()
@@ -861,16 +890,19 @@ def _learn_profile(paths: Paths, env: Mapping[str, str], location: str) -> None:
 
 
 def _prepare_start(paths: Paths, env: Mapping[str, str], pkg: str, apk: Path,
-                   prepare_microg: bool = True) -> None:
+                   prepare_microg: bool = True, urgent_held: bool = False) -> bool:
     """Before ATL: runtime if needed (e.g. after a Flatpak update), the app with QUICK if it has no current
     code (direct start, F180), and its native libraries. No FULL compile runs while the app is opening/running:
     on the 1.9 GB tablet a background dex2oat of even a small app competes with the foreground app (games!).
     The management window prepares stale apps when opened (FULL for small apps, speed-profile for large apps with
-    a baseline profile); explicit installs compile them the same way."""
+    a baseline profile); explicit installs compile them the same way. Returns whether ATL may skip native
+    extraction (the natives marker was just validated)."""
     location = str(apk)
     dexopt.clean_stale_tmp(paths, env)
+    if urgent_held:
+        return _prepare_start_urgent(paths, env, pkg, apk, location, prepare_microg)
     with dexopt.urgent(paths, location):
-        _prepare_start_urgent(paths, env, pkg, apk, location, prepare_microg)
+        return _prepare_start_urgent(paths, env, pkg, apk, location, prepare_microg)
 
 
 def _microg_services(paths: Paths) -> list[tuple[str, Path]]:
@@ -884,32 +916,32 @@ def _microg_services(paths: Paths) -> list[tuple[str, Path]]:
     return out
 
 
-def _ensure_natives_quietly(paths: Paths, pkg: str, apk: Path) -> None:
+def _ensure_natives_quietly(paths: Paths, pkg: str, apk: Path) -> bool:
     """One extract_natives pass (skipping files newer than their APK) when the marker is missing or stale:
     bootstraps installs made by an older starter (no marker yet) and repairs a cleared lib dir; cheap no-op once
-    the marker is valid."""
+    the marker is valid. Returns whether ATL may skip native extraction."""
     try:
-        dexopt.ensure_natives(paths, pkg, apk)
+        return dexopt.ensure_natives(paths, pkg, apk)
     except (StarterError, OSError):
-        pass                    # ATL extracts on its own when the marker cannot be written
+        return False            # ATL extracts on its own when the marker cannot be written
 
 
 def _prepare_start_urgent(paths: Paths, env: Mapping[str, str], pkg: str, apk: Path, location: str,
-                          prepare_microg: bool = True) -> None:
+                          prepare_microg: bool = True) -> bool:
     try:
         dexopt.ensure_runtime(paths, env, _stderr)
     except (StarterError, OSError) as e:
         _stderr(_("the Android runtime could not be prepared in advance: {reason}").format(reason=describe_error(e)))
-        _ensure_natives_quietly(paths, pkg, apk)
-        return
+        return _ensure_natives_quietly(paths, pkg, apk)
     flt = dexopt.app_filter(paths, location)
     if flt is None:
         try:
             _compile_and_unpack(paths, env, pkg, apk, dexopt.QUICK, is_urgent=True)
         except (StarterError, OSError):
             pass                # ART compiles it at the start and ATL unpacks, as before
+        skip_natives = _ensure_natives_quietly(paths, pkg, apk)
     else:
-        _ensure_natives_quietly(paths, pkg, apk)
+        skip_natives = _ensure_natives_quietly(paths, pkg, apk)
     # ATL loads the installed microG packages into this app's process; if their odex is stale after an ATL
     # update, ART auto-compiles each of them with its default speed filter during startup. Verify them once,
     # before an app that actually uses Google Play services opens; games without GMS skip this entirely.
@@ -925,7 +957,7 @@ def _prepare_start_urgent(paths: Paths, env: Mapping[str, str], pkg: str, apk: P
                 _compile_and_unpack(paths, env, service, service_apk, dexopt.QUICK, is_urgent=True)
             except (StarterError, OSError):
                 pass
-    return None
+    return skip_natives
 
 
 def prepare_all(paths: Paths, env: Mapping[str, str], report: Callable[[str], None],
@@ -1037,9 +1069,11 @@ def refresh_menu_entries(paths: Paths, lang: str | None, renewing: Callable[[str
 def _tell_crash(env: Mapping[str, str], label: str, rc: int, gpu_lost: bool = False) -> None:
     """Started from the menu entry, a crash ends the window without a word: say it in a small window. The
     starter's window says it itself for the apps it starts (APK_STARTER_FROM_WINDOW)."""
+    if rc == 0 or env.get("APK_STARTER_FROM_WINDOW"):
+        return                                  # normal end: do not load gui_model on every start
     from .gui_model import crash_meaning
     meaning = crash_meaning(True, rc, gpu_lost)
-    if meaning is None or env.get("APK_STARTER_FROM_WINDOW"):
+    if meaning is None:
         return
     from . import install_request
     install_request._dialog(env, _("{app} ended unexpectedly.").format(app=label), meaning, [("close", _("Close"))])

@@ -2,15 +2,35 @@
 
 The language follows LANGUAGE, LC_ALL, LC_MESSAGES and LANG; English is the source language and the fallback."""
 import gettext
+import os
 from pathlib import Path
 
 DOMAIN = "apk-starter"
+_CATALOG_KEY = None
+_CATALOG = None
 
 
 def setup(prefix: Path) -> None:
     """Make our catalog the default domain; argparse's own texts ("usage: ", ...) are looked up there too."""
+    global _CATALOG_KEY, _CATALOG
     gettext.bindtextdomain(DOMAIN, str(prefix / "share" / "locale"))
     gettext.textdomain(DOMAIN)
+    _CATALOG_KEY = _CATALOG = None
+
+
+def _catalog():
+    """The catalog for the current domain binding and environment, looked up once instead of on every message
+    (gettext.dgettext() calls find() and stats locale folders on each call: ~1 ms per string, 20+ on a start)."""
+    global _CATALOG_KEY, _CATALOG
+    key = (gettext.bindtextdomain(DOMAIN), os.environ.get("LANGUAGE", ""), os.environ.get("LC_ALL", ""),
+           os.environ.get("LC_MESSAGES", ""), os.environ.get("LANG", ""))
+    if key != _CATALOG_KEY:
+        try:
+            _CATALOG = gettext.translation(DOMAIN, key[0], fallback=True)
+        except OSError:
+            _CATALOG = None
+        _CATALOG_KEY = key
+    return _CATALOG
 
 
 def follow_desktop(env) -> None:
@@ -22,7 +42,8 @@ def follow_desktop(env) -> None:
 
 
 def _(message: str) -> str:
-    return gettext.dgettext(DOMAIN, message)
+    catalog = _catalog()
+    return message if catalog is None else catalog.gettext(message)
 
 
 def N_(message: str) -> str:

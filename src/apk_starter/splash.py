@@ -10,15 +10,13 @@ Missing GTK, no display, a missing or broken icon and any other problem end quie
 never keep an app from starting."""
 from __future__ import annotations
 
-import argparse
-import math
 import os
 import sys
-import time
 
 DEFAULT_TIMEOUT_S = 30.0
 SHOW_DELAY_MS = 300          # a running app activates its window almost at once: no splash flash then
 POLL_MS = 50
+SPLASH_NICE = 10             # below ATL/JVM/ART: a splash must not take CPU from the app that is booting
 WIDTH, HEIGHT = 360, 260
 ICON_SIZE = 128
 
@@ -45,7 +43,9 @@ window.splash {
 """
 
 
-def parse_args(argv: list[str]) -> argparse.Namespace:
+def parse_args(argv: list[str]):
+    import argparse
+    import math
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--icon", default="")
     parser.add_argument("--label", default="")
@@ -175,6 +175,7 @@ def _build_window(app, args, Gtk, Gdk, Pango):
 
 
 def run(argv: list[str]) -> int:
+    import time
     args = parse_args(argv)
     try:
         import gi
@@ -276,7 +277,16 @@ def run(argv: list[str]) -> int:
     return 0
 
 
+def lower_priority() -> None:
+    """Run the splash below ATL/JVM/ART so it does not compete for the CPU on a 2 GB tablet."""
+    try:
+        os.nice(SPLASH_NICE)
+    except (AttributeError, OSError):
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    lower_priority()                             # before argparse, GTK and ctypes are imported
     try:
         return run(list(sys.argv[1:] if argv is None else argv))
     except Exception:

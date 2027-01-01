@@ -76,7 +76,7 @@ def test_android_data_moves_the_cache(art):
 
 def test_aarch64_compiles_for_arm64(art, tmp_path, monkeypatch):
     """ART's names on aarch64: instruction set arm64 (also the dalvik-cache folder), the features of FromCppDefines()."""
-    monkeypatch.setattr(dexopt.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(dexopt, "_machine", lambda: "aarch64")
     assert dexopt.dalvik_cache(Paths.from_env(art.env), {"ANDROID_DATA": "/x"}) == Path("/x/dalvik-cache/arm64")
     apk = make_apk(tmp_path / "demo.apk", manifest=axml_manifest())
     dexopt.compile_app(art.paths, art.env, str(apk), "verify")
@@ -624,7 +624,7 @@ def test_native_libraries_of_the_abi_atl_picks_with_the_bridge(art, tmp_path, mo
     lib_bridge = tmp_path / "libberberis_arm64.so"
     lib_bridge.write_bytes(b"")
     monkeypatch.setattr(splits, "NATIVE_BRIDGE", lib_bridge)
-    monkeypatch.setattr(splits.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(splits, "_machine", lambda: "x86_64")
     apk = make_apk(tmp_path / "demo.apk", manifest=axml_manifest(), files=files)
     dexopt.extract_natives(art.paths, PKG, apk)
     lib = art.paths.data(PKG) / f"{PKG}.apk_" / "lib"
@@ -641,6 +641,9 @@ def test_profile_summary_validates_compressed_v010_payload(tmp_path):
     p.write_bytes(data)
     summary = dexopt._profile_summary(p)
     assert summary == {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "raw": len(raw)}
+    assert dexopt._profile_summary_cache_file(p).is_file()
+    dexopt._PROFILE_SUMMARY_CACHE.clear()                # a new process reads the sidecar
+    assert dexopt._profile_summary(p) == summary
     # identical-content rewrite (new mtime/ctime, same bytes) keeps the summary; different content invalidates cache
     os.utime(p, ns=(time.time_ns(), time.time_ns() + 10**9))
     assert dexopt._profile_summary(p) == summary
@@ -654,6 +657,30 @@ def test_profile_summary_validates_compressed_v010_payload(tmp_path):
         p.write_bytes(bad)
         assert dexopt._profile_summary(p) is None
     assert dexopt._profile_summary(tmp_path / "missing.prof") is None
+
+
+def test_profile_summary_sidecar_does_not_hide_corrupt_or_changed_profiles(tmp_path):
+    raw = _raw(40 * KIB)
+    data = _prof(raw)
+    p = tmp_path / "runtime.prof"
+    p.write_bytes(data)
+    summary = dexopt._profile_summary(p)
+    cache = dexopt._profile_summary_cache_file(p)
+    assert summary is not None and cache.is_file()
+    # corrupt same-size payload with a new mtime: the sidecar is stale and full validation rejects it
+    corrupt = data[: len(data) // 2] + b"\xff" * (len(data) - len(data) // 2)
+    p.write_bytes(corrupt)
+    os.utime(p, ns=(time.time_ns(), time.time_ns() + 10**9))
+    dexopt._PROFILE_SUMMARY_CACHE.clear()
+    assert dexopt._profile_summary(p) is None
+    # truncated file likewise (new identity)
+    p.write_bytes(data[:40])
+    dexopt._PROFILE_SUMMARY_CACHE.clear()
+    assert dexopt._profile_summary(p) is None
+    # restored valid bytes are accepted again
+    p.write_bytes(data)
+    dexopt._PROFILE_SUMMARY_CACHE.clear()
+    assert dexopt._profile_summary(p) == summary
 
 
 def test_runtime_profile_overrides_embedded_baseline_profile(art, tmp_path, monkeypatch):

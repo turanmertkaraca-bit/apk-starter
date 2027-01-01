@@ -17,17 +17,10 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
-import hashlib
 import json
 import os
-import platform
-import shutil
-import signal
 import stat
-import struct
 import time
-import zipfile
-import zlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 
@@ -36,10 +29,18 @@ from .i18n import _
 from .paths import Paths
 
 FLATPAK_INFO = Path("/.flatpak-info")
-# ART's instruction set for this computer's processor (platform.machine()) and the features ART passes for it to
-# dex2oat (Runtime::AddCurrentRuntimeFeaturesAsDex2OatArguments: InstructionSetFeatures::FromCppDefines() of its build)
+# ART's instruction set for this computer's processor (os.uname().machine, like platform.machine()) and the features
+# ART passes for it to dex2oat (Runtime::AddCurrentRuntimeFeaturesAsDex2OatArguments:
+# InstructionSetFeatures::FromCppDefines() of its build)
 ISAS = {"x86_64": ("x86_64", "-ssse3,-sse4.1,-sse4.2,-avx,-avx2,-popcnt"),
         "aarch64": ("arm64", "-a53,-crc,-lse,-fp16,-dotprod")}
+
+
+def _machine() -> str:
+    """This computer's processor name; replaces platform.machine() (~5 ms import saved on every start)."""
+    return os.uname().machine
+
+
 FULL = "speed"          # what ART uses without a filter, i.e. the code quality apps had so far
 QUICK = "verify"        # Android's install filter without a profile: no AOT code, 6x faster to make
 PROFILE = "speed-profile"  # Android's background filter for an app with an embedded baseline profile
@@ -116,7 +117,7 @@ def app_context(paths: Paths) -> str:
 def dalvik_cache(paths: Paths, env: Mapping[str, str] | None = None) -> Path:
     """art_standalone GetDalvikCache(): $ANDROID_DATA/dalvik-cache, else $XDG_CACHE_HOME/art."""
     data = (env if env is not None else os.environ).get("ANDROID_DATA")
-    return (Path(data) / "dalvik-cache" if data else paths.cache_home / "art") / ISAS[platform.machine()][0]
+    return (Path(data) / "dalvik-cache" if data else paths.cache_home / "art") / ISAS[_machine()][0]
 
 
 def cache_file(paths: Paths, location: str, env: Mapping[str, str] | None = None) -> Path:
@@ -138,14 +139,36 @@ def _build_info_bytes(paths: Paths) -> bytes:
         return b""
 
 
+def _file_stamp(path: Path) -> list:
+    try:
+        st = path.stat()
+    except OSError:
+        return [str(path)]
+    return [str(path), st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino]
+
+
 def runtime_key(paths: Paths) -> str:
     """Identity of the compiled runtime and jars, from the pinned component commits in build-info. A Flatpak
     rebuild that only changes the starter's Python code keeps the boot image and app caches; only a runtime
     change (ATL, ART, api-impl) invalidates them. Without build-info, fall back to the Flatpak commit."""
-    import configparser
     raw = _build_info_bytes(paths)
     if raw.strip():
-        return "build-info-" + hashlib.sha256(raw).hexdigest()[:16]
+        stamp = _file_stamp(paths.build_info())
+        text = raw.decode("utf-8", "replace")
+        cache = _state_dir(paths) / "runtime-key.json"
+        try:
+            saved = json.loads(cache.read_text(encoding="utf-8"))
+            if (isinstance(saved, dict) and saved.get("stamp") == stamp and saved.get("raw") == text
+                    and isinstance(saved.get("key"), str) and saved["key"].startswith("build-info-")):
+                return saved["key"]
+        except (OSError, ValueError, TypeError):
+            pass
+        import hashlib
+        key = "build-info-" + hashlib.sha256(raw).hexdigest()[:16]
+        with contextlib.suppress(OSError):
+            _write(cache, json.dumps({"stamp": stamp, "raw": text, "key": key}))
+        return key
+    import configparser
     cp = configparser.ConfigParser(interpolation=None, strict=False)
     try:
         cp.read(FLATPAK_INFO, encoding="utf-8")
@@ -154,6 +177,7 @@ def runtime_key(paths: Paths) -> str:
         commit = ""
     if commit:
         return commit
+    import hashlib
     return "build-info-" + hashlib.sha256(raw).hexdigest()[:16]
 
 
@@ -177,6 +201,7 @@ def _api_impl_fingerprint(paths: Paths) -> str | None:
     except (OSError, ValueError, KeyError, TypeError):
         pass
     try:
+        import hashlib
         import zipfile
         digest = hashlib.sha256()
         with zipfile.ZipFile(path) as z:
@@ -210,7 +235,22 @@ def app_key(paths: Paths) -> str:
         art, bionic = fields.get("art_commit", ""), fields.get("bionic_commit", "")
         api_impl = _api_impl_fingerprint(paths)
         if art and api_impl:
-            return "app-" + hashlib.sha256(f"{art}\n{bionic}\n{api_impl}".encode("utf-8")).hexdigest()[:16]
+            stamp = _file_stamp(paths.build_info())
+            text = raw.decode("utf-8", "replace")
+            cache = _state_dir(paths) / "app-key.json"
+            try:
+                saved = json.loads(cache.read_text(encoding="utf-8"))
+                if (isinstance(saved, dict) and saved.get("stamp") == stamp and saved.get("raw") == text
+                        and saved.get("api_impl") == api_impl
+                        and isinstance(saved.get("key"), str) and saved["key"].startswith("app-")):
+                    return saved["key"]
+            except (OSError, ValueError, TypeError):
+                pass
+            import hashlib
+            key = "app-" + hashlib.sha256(f"{art}\n{bionic}\n{api_impl}".encode("utf-8")).hexdigest()[:16]
+            with contextlib.suppress(OSError):
+                _write(cache, json.dumps({"stamp": stamp, "raw": text, "api_impl": api_impl, "key": key}))
+            return key
     return runtime_key(paths)
 
 
@@ -237,6 +277,7 @@ def background_full_allowed(location: str) -> bool:
 
 def has_baseline_profile(location: str) -> bool:
     """Whether the APK ships ART's baseline profile (assets/dexopt/baseline.prof)."""
+    import zipfile
     try:
         with zipfile.ZipFile(location) as z:
             return PROFILE_ENTRY in z.namelist()
@@ -327,6 +368,7 @@ def urgent_active(paths: Paths, own: str | None = None) -> bool:
 def _run(cmd: list[str], env: Mapping[str, str], idle: bool = False,
          paused: Callable[[], bool] | None = None) -> subprocess.CompletedProcess:
     """`paused`: asked every PAUSE_POLL_S; while it says yes the program is stopped (SIGSTOP), see urgent()."""
+    import signal
     import subprocess
     def lower_priority() -> None:
         with contextlib.suppress(OSError, AttributeError):
@@ -405,6 +447,7 @@ def compiled_profile_path(paths: Paths, location: str) -> Path:
 
 def _baseline_bytes(location: str) -> bytes | None:
     """The APK's embedded baseline profile, or None if it has no readable one."""
+    import zipfile
     try:
         with zipfile.ZipFile(location) as z:
             if PROFILE_ENTRY not in z.namelist():
@@ -417,11 +460,56 @@ def _baseline_bytes(location: str) -> bytes | None:
 
 _PROFILE_SUMMARY_CACHE: dict[tuple[str, int, int, int, int], dict | None] = {}
 _PROFILE_SUMMARY_CACHE_MAX = 32
+_NO_CACHE = object()
+
+
+def _profile_summary_cache_file(path: Path) -> Path:
+    """Sidecar next to a runtime profile: its summary is recomputed whenever the profile's stat identity changes."""
+    return path.with_name(f".{path.name}.summary")
+
+
+def _cached_summary(summary: object, size: int) -> dict | None:
+    if summary is None:
+        return None
+    if (isinstance(summary, dict) and set(summary) == {"sha256", "size", "raw"}
+            and isinstance(summary["sha256"], str) and len(summary["sha256"]) == 64
+            and type(summary["size"]) is int and summary["size"] == size
+            and type(summary["raw"]) is int and summary["raw"] >= 0):
+        return summary
+    return _NO_CACHE
+
+
+def _load_summary_sidecar(path: Path, key: tuple[str, int, int, int, int]) -> object:
+    """The cached summary of `path` from its sidecar if it belongs to this exact file identity; _NO_CACHE if not.
+    A corrupt/truncated profile is only ever cached as None for its own stat identity; any rewrite (new size,
+    mtime, ctime or inode) falls through to full validation."""
+    cache = _profile_summary_cache_file(path)
+    try:
+        saved = json.loads(cache.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError, UnicodeError):
+        return _NO_CACHE
+    if not isinstance(saved, dict) or saved.get("key") != list(key) or "summary" not in saved:
+        return _NO_CACHE
+    checked = _cached_summary(saved["summary"], key[1])
+    if checked is _NO_CACHE:
+        return _NO_CACHE
+    return None if checked is None else dict(checked)
+
+
+def _store_summary_sidecar(path: Path, key: tuple[str, int, int, int, int], summary: dict | None) -> None:
+    try:
+        _replace_bytes(_profile_summary_cache_file(path),
+                       json.dumps({"key": list(key), "summary": summary}).encode("utf-8"))
+    except OSError:
+        pass
 
 
 def _summarize_profile_bytes(data: bytes) -> dict | None:
     """Summary of a valid compressed ART v010 profile, else None. Validates the magic/version/header layout
     and that the zlib payload at PROFILE_HEADER_SIZE inflates completely (truncated or corrupt streams fail)."""
+    import hashlib
+    import struct
+    import zlib
     if len(data) <= PROFILE_HEADER_SIZE or data[:len(PROFILE_MAGIC)] != PROFILE_MAGIC:
         return None
     version = data[4:8]
@@ -449,8 +537,9 @@ def _summarize_profile_bytes(data: bytes) -> dict | None:
 
 def _profile_summary(path: Path) -> dict | None:
     """{"sha256", "size", "raw"} of a valid ART runtime profile, None if missing, empty, corrupt or
-    truncated. Cached in-process by file identity (size/mtime/ctime/inode) so the hot paths summarize a
-    profile once; the summary is only 3 fields, the profile itself is ~160 KB compressed / ~800 KB raw."""
+    truncated. Cached in-process and in a sidecar by the file's identity (size/mtime/ctime/inode): a launch
+    then skips reading, inflating and hashing the ~160 KB compressed / ~800 KB raw profile (measured 10.5 ms
+    locally, more on the tablet); any rewrite has a new identity and is fully validated again."""
     try:
         with open(path, "rb") as f:
             st = os.fstat(f.fileno())
@@ -458,14 +547,23 @@ def _profile_summary(path: Path) -> dict | None:
             if key in _PROFILE_SUMMARY_CACHE:
                 cached = _PROFILE_SUMMARY_CACHE[key]
                 return None if cached is None else dict(cached)
+            cached = _load_summary_sidecar(path, key)
+            if cached is not _NO_CACHE:
+                _remember_summary(key, cached)
+                return None if cached is None else dict(cached)
             data = f.read()
     except OSError:
         return None
     summary = _summarize_profile_bytes(data)
-    if len(_PROFILE_SUMMARY_CACHE) >= _PROFILE_SUMMARY_CACHE_MAX:
+    _remember_summary(key, summary)
+    _store_summary_sidecar(path, key, summary)
+    return None if summary is None else dict(summary)
+
+
+def _remember_summary(key: tuple[str, int, int, int, int], summary: dict | None) -> None:
+    if key not in _PROFILE_SUMMARY_CACHE and len(_PROFILE_SUMMARY_CACHE) >= _PROFILE_SUMMARY_CACHE_MAX:
         _PROFILE_SUMMARY_CACHE.pop(next(iter(_PROFILE_SUMMARY_CACHE)))
     _PROFILE_SUMMARY_CACHE[key] = summary
-    return None if summary is None else dict(summary)
 
 
 def _fallback_summary(data: bytes) -> dict:
@@ -474,6 +572,7 @@ def _fallback_summary(data: bytes) -> dict:
     summary = _summarize_profile_bytes(data)
     if summary is not None:
         return summary
+    import hashlib
     return {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "raw": len(data)}
 
 
@@ -663,6 +762,7 @@ def microg_profiles_configured(paths: Paths) -> bool:
 
 def _embedded_profile(location: str, dest: Path) -> Path | None:
     """Extract the APK's baseline profile (and its metadata, if present) into `dest` for dex2oat."""
+    import zipfile
     data = _baseline_bytes(location)
     if data is None:
         return None
@@ -809,7 +909,7 @@ def _dex2oat(paths: Paths, env: Mapping[str, str], location: str, context: str, 
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.parent / f".apk-starter-{os.getpid()}-{time.monotonic_ns()}"
     tmp.mkdir()
-    isa, features = ISAS[platform.machine()]
+    isa, features = ISAS[_machine()]
     cpus = len(os.sched_getaffinity(0))
     # Idle background compiles take at most 2 threads: on a low-RAM tablet dex2oat's per-thread compiler
     # state is what pushes the running app into swap, while two idle threads still finish small apps quickly.
@@ -838,6 +938,7 @@ def _dex2oat(paths: Paths, env: Mapping[str, str], location: str, context: str, 
         os.replace(tmp / out.name, out)
         return True
     finally:
+        import shutil
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -847,6 +948,7 @@ def _clean_tmp(cache: Path) -> None:
         for d in cache.glob(".apk-starter-*"):
             with contextlib.suppress(OSError):
                 if time.time() - d.stat().st_mtime > STALE_TMP_S:
+                    import shutil
                     shutil.rmtree(d, ignore_errors=True)
 
 
@@ -1019,6 +1121,8 @@ def extract_natives(paths: Paths, pkg: str, apk: Path, splits: Sequence[Path] | 
     file newer than the APK is kept. Extracts the base APK and its `splits` (default: the installed split APKs)
     into <data>/<pkg>.apk_/lib/ and, only after every part succeeded, atomically writes the marker that
     skip_natives_extraction() validates on later launches."""
+    import shutil
+    import zipfile
     from . import splits as splits_module
     parts = _native_parts(paths, pkg, apk, splits)
     lib = paths.data(pkg) / f"{pkg}.apk_" / "lib"
@@ -1141,17 +1245,20 @@ def skip_natives_extraction(paths: Paths, pkg: str, apk: Path | None = None,
 
 
 def ensure_natives(paths: Paths, pkg: str, apk: Path | None = None,
-                   splits: Sequence[Path] | None = None) -> None:
+                   splits: Sequence[Path] | None = None) -> bool:
     """No-op when the natives marker is current; otherwise one extract_natives pass (existing files newer than
     their APK are kept) rewrites the marker. Used by preparation and to bootstrap installs made by an older
-    starter that had no marker yet."""
+    starter that had no marker yet. Returns whether ATL may skip native extraction (the marker is current and
+    records native libraries), so callers need not validate it again."""
     parts = _native_parts(paths, pkg, apk, splits)
-    if _validated_natives_marker(paths, pkg, parts) is not None:
-        return
-    if splits is None:
-        extract_natives(paths, pkg, parts[0])
-    else:
-        extract_natives(paths, pkg, parts[0], splits)
+    marker = _validated_natives_marker(paths, pkg, parts)
+    if marker is None:
+        if splits is None:
+            extract_natives(paths, pkg, parts[0])
+        else:
+            extract_natives(paths, pkg, parts[0], splits)
+        marker = _validated_natives_marker(paths, pkg, parts)
+    return marker is not None and marker.get("abi") is not None and bool(marker.get("targets"))
 
 
 def stale_installed(paths: Paths) -> list[str]:

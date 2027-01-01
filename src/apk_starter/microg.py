@@ -6,7 +6,6 @@ ATL loads Play Services into the app's own process from its installed APKs, whic
 So the installed microG APKs sit in apps/ (as on Android, Play Services count as installed), and every app, which has
 its own ANDROID_APP_DATA_DIR here, links to ONE shared data folder per microG package: the folder microG uses when
 it is started itself (its settings), so a login or registration there is seen by every app."""
-import hashlib
 import json
 import os
 import re
@@ -99,6 +98,7 @@ def download(pkg: str, dest: Path, fetch: Callable[[str, int, Callable[[bytes], 
              signer: str = SIGNER) -> ApkInfo:
     """The newest APK of `pkg` from the microG repository into dest, checked: SHA-256 of the file (from the index,
     and pinned for GsfProxy), for GmsCore and Companion also the v2 signature by the NOGAPPS certificate, package name and version."""
+    import hashlib
     import urllib.error
     fetch = fetch or _get
     try:
@@ -190,8 +190,12 @@ def link_into(paths: Paths, pkg: str) -> None:
     """Make microG visible to `pkg` (before ATL starts it): the data folders of the installed microG packages."""
     base = paths.data(pkg)
     for mpkg in SERVICES:
-        if mpkg != pkg and paths.apk(mpkg).is_file():
-            name = f"{mpkg}.apk_"
-            shared = paths.data(mpkg) / name
-            shared.mkdir(parents=True, exist_ok=True)
-            _symlink(base / name, shared)
+        if mpkg == pkg or not paths.apk(mpkg).is_file():
+            continue
+        name = f"{mpkg}.apk_"
+        shared = paths.data(mpkg) / name
+        link = base / name
+        if link.is_symlink() and link.readlink() == shared and shared.is_dir():
+            continue                                # already linked: no mkdir per start
+        shared.mkdir(parents=True, exist_ok=True)
+        _symlink(link, shared)

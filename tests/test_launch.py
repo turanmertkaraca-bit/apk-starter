@@ -80,6 +80,15 @@ def test_command_and_env(tmp_path):
     assert env["ATL_APP_DETAILS_COMMAND"] == f"{program} --details"
 
 
+def test_build_env_uses_preloaded_settings_and_optional_natives_hint(tmp_path):
+    p = Paths(tmp_path / "d", tmp_path / "c", Path("/app"))
+    settings = Settings().with_app("org.a", titlebar="system-navigation", mouse_as_touch=True)
+    env = build_env(p, "org.a", {}, settings=settings, skip_natives=True)
+    assert env["ATL_TITLEBAR"] == "system-navigation" and env["ATL_MOUSE_AS_TOUCH"] == "1"
+    assert env["ATL_SKIP_NATIVES_EXTRACTION"] == "1"
+    assert build_env(p, "org.a", {}, settings=settings, skip_natives=False).get("ATL_SKIP_NATIVES_EXTRACTION") is None
+
+
 def test_deprecated_ngl_gsk_renderer_is_mapped_to_gl(tmp_path):
     p = Paths(tmp_path / "d", tmp_path / "c", Path("/app"))
     assert build_env(p, "org.example.demo", {"GSK_RENDERER": "ngl"})["GSK_RENDERER"] == "gl"

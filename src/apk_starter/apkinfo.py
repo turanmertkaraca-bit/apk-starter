@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import contextlib
 import re
-from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import ApkError, StarterError
@@ -37,21 +36,62 @@ def is_bundle(path: str | Path) -> bool:
     return Path(path).suffix.lower() in BUNDLE_SUFFIXES
 
 
-@dataclass(frozen=True)
 class ApkInfo:
-    path: Path
-    package: str
-    label: str
-    version_name: str | None
-    version_code: int | None
-    min_sdk: int | None
-    target_sdk: int | None
-    icon: bytes | None
-    link_filters: tuple[LinkFilter, ...] = ()      # for the menu entry's MimeType (links opened in the app)
-    share_types: tuple[str, ...] = ()               # likewise: files it takes shared (ACTION_SEND)
-    permissions: tuple[str, ...] = ()               # <uses-permission>, for the switches in the window
-    uses_gms: bool = False                          # built with Google Play Services (microG offered)
-    gecko_gpu: bool = False                         # GeckoView app with a GPU process (Firefox): gecko.py
+    """Parsed package data (immutable value; a plain class keeps `dataclasses`/`inspect` out of the start path)."""
+    __slots__ = ("path", "package", "label", "version_name", "version_code", "min_sdk", "target_sdk", "icon",
+                 "link_filters", "share_types", "permissions", "uses_gms", "gecko_gpu")
+
+    def __init__(self, path: Path, package: str, label: str, version_name: str | None, version_code: int | None,
+                 min_sdk: int | None, target_sdk: int | None, icon: bytes | None,
+                 link_filters: tuple[LinkFilter, ...] = (),   # for the menu entry's MimeType (links opened in the app)
+                 share_types: tuple[str, ...] = (),            # likewise: files it takes shared (ACTION_SEND)
+                 permissions: tuple[str, ...] = (),            # <uses-permission>, for the switches in the window
+                 uses_gms: bool = False,                       # built with Google Play Services (microG offered)
+                 gecko_gpu: bool = False):                     # GeckoView app with a GPU process (Firefox): gecko.py
+        object.__setattr__(self, "path", Path(path))
+        object.__setattr__(self, "package", package)
+        object.__setattr__(self, "label", label)
+        object.__setattr__(self, "version_name", version_name)
+        object.__setattr__(self, "version_code", version_code)
+        object.__setattr__(self, "min_sdk", min_sdk)
+        object.__setattr__(self, "target_sdk", target_sdk)
+        object.__setattr__(self, "icon", icon)
+        object.__setattr__(self, "link_filters", link_filters)
+        object.__setattr__(self, "share_types", share_types)
+        object.__setattr__(self, "permissions", permissions)
+        object.__setattr__(self, "uses_gms", uses_gms)
+        object.__setattr__(self, "gecko_gpu", gecko_gpu)
+
+    def __setattr__(self, name, value):
+        raise AttributeError(f"cannot assign to field {name!r}")
+
+    def _key(self):
+        return (self.path, self.package, self.label, self.version_name, self.version_code, self.min_sdk,
+                self.target_sdk, self.icon, self.link_filters, self.share_types, self.permissions, self.uses_gms,
+                self.gecko_gpu)
+
+    def __eq__(self, other):
+        return isinstance(other, ApkInfo) and self._key() == other._key()
+
+    def __hash__(self):
+        return hash(self._key())
+
+    def __repr__(self):
+        return (f"ApkInfo(path={self.path!r}, package={self.package!r}, label={self.label!r}, "
+                f"version_name={self.version_name!r}, version_code={self.version_code!r}, min_sdk={self.min_sdk!r}, "
+                f"target_sdk={self.target_sdk!r}, icon={self.icon!r}, link_filters={self.link_filters!r}, "
+                f"share_types={self.share_types!r}, permissions={self.permissions!r}, uses_gms={self.uses_gms!r}, "
+                f"gecko_gpu={self.gecko_gpu!r})")
+
+    def replace(self, **changes):
+        """A copy with the given fields changed (dataclasses.replace without the dataclasses import)."""
+        return ApkInfo(**{**dict(zip(self.__slots__, self._key())), **changes})
+
+    def as_dict(self) -> dict:
+        """The scalar fields kept in the APK info cache (no path/icon/link filters/share types)."""
+        return {"package": self.package, "label": self.label, "version_name": self.version_name,
+                "version_code": self.version_code, "min_sdk": self.min_sdk, "target_sdk": self.target_sdk,
+                "permissions": self.permissions, "uses_gms": self.uses_gms, "gecko_gpu": self.gecko_gpu}
 
 
 def _read(z, name: str, limit: int) -> bytes:

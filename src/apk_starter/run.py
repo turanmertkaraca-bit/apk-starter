@@ -1,13 +1,13 @@
 """Run android-translation-layer as a child: optional log with versioned header and trailer, exit mapping."""
+from __future__ import annotations
+
 import os
 import re
-import shlex
 import signal
 import select
 import subprocess
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 
 from .apkinfo import ApkInfo
@@ -30,7 +30,7 @@ GPU_LOST_RE = re.compile(rb"VK_ERROR_DEVICE_LOST|GPU faulted or hung")
 SCAN_OVERLAP = 64       # a line split between two reads
 
 
-def default_log_path(paths: Paths, pkg: str, now: datetime) -> Path:
+def default_log_path(paths: Paths, pkg: str, now) -> Path:
     return paths.logs_dir() / f"{pkg}-{now:%Y%m%d-%H%M%S}.log"
 
 
@@ -59,7 +59,8 @@ def runtime_name(flatpak_info: Path = Path("/.flatpak-info")) -> str:
 
 
 def header_fields(info: ApkInfo, build: dict[str, str], runtime: str, cmd: list[str],
-                  started: datetime, version: str) -> dict[str, str]:
+                  started, version: str) -> dict[str, str]:
+    import shlex
     def s(v: object) -> str:
         return "" if v is None else " ".join(str(v).splitlines() or [""])
 

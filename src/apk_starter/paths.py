@@ -1,7 +1,6 @@
 """Folder layout: everything the starter writes lives under XDG_DATA_HOME / XDG_CACHE_HOME."""
 import re
 from collections.abc import Mapping, MutableMapping
-from dataclasses import dataclass
 from pathlib import Path
 
 from .apkinfo import MAX_PACKAGE, PACKAGE_RE
@@ -31,13 +30,36 @@ def _safe(pkg: str) -> str:
     return pkg
 
 
-@dataclass(frozen=True)
 class Paths:
-    data_home: Path
-    cache_home: Path
-    prefix: Path
-    launcher: Path | None = None        # APK_STARTER_PROGRAM: what starts this starter, if not <prefix>/bin/apk-starter
-    trust_store: Path | None = None     # APK_STARTER_TRUST_STORE: the system's PEM bundle of CA certificates (AppImage)
+    """Folder layout (immutable value; a plain class instead of a dataclass keeps `dataclasses`/`inspect` out of
+    the start path: importing them cost ~70 ms on the tablet)."""
+    __slots__ = ("data_home", "cache_home", "prefix", "launcher", "trust_store", "_apps", "_data")
+
+    def __init__(self, data_home: Path, cache_home: Path, prefix: Path, launcher: Path | None = None,
+                 trust_store: Path | None = None):
+        object.__setattr__(self, "data_home", data_home)
+        object.__setattr__(self, "cache_home", cache_home)
+        object.__setattr__(self, "prefix", prefix)
+        object.__setattr__(self, "launcher", launcher)        # APK_STARTER_PROGRAM: what starts this starter, if not <prefix>/bin/apk-starter
+        object.__setattr__(self, "trust_store", trust_store)  # APK_STARTER_TRUST_STORE: CA bundle (AppImage)
+        object.__setattr__(self, "_apps", data_home / "apps")
+        object.__setattr__(self, "_data", data_home / "data")
+
+    def __setattr__(self, name, value):
+        raise AttributeError(f"cannot assign to field {name!r}")
+
+    def __eq__(self, other):
+        return isinstance(other, Paths) and self._key() == other._key()
+
+    def __hash__(self):
+        return hash(self._key())
+
+    def __repr__(self):
+        return (f"Paths(data_home={self.data_home!r}, cache_home={self.cache_home!r}, prefix={self.prefix!r}, "
+                f"launcher={self.launcher!r}, trust_store={self.trust_store!r})")
+
+    def _key(self):
+        return (self.data_home, self.cache_home, self.prefix, self.launcher, self.trust_store)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Paths":
@@ -51,14 +73,14 @@ class Paths:
         )
 
     def apps_dir(self) -> Path:
-        return self.data_home / "apps"
+        return self._apps
 
     def apk(self, pkg: str) -> Path:
-        return self.apps_dir() / f"{_safe(pkg)}.apk"
+        return self._apps / f"{_safe(pkg)}.apk"
 
     def splits_dir(self, pkg: str) -> Path:
         """The configuration parts of a split APK (ABI, density, language), next to the base <pkg>.apk."""
-        return self.apps_dir() / f"{_safe(pkg)}.splits"
+        return self._apps / f"{_safe(pkg)}.splits"
 
     def split_apk(self, pkg: str, split: str) -> Path:
         """The part named `split` (its manifest's split=): split_<split>.apk, the name Android's PackageInstaller gives
@@ -73,14 +95,14 @@ class Paths:
             return []
 
     def meta(self, pkg: str) -> Path:
-        return self.apps_dir() / f"{_safe(pkg)}.json"
+        return self._apps / f"{_safe(pkg)}.json"
 
     def icon(self, pkg: str) -> Path:
-        return self.apps_dir() / f"{_safe(pkg)}.png"
+        return self._apps / f"{_safe(pkg)}.png"
 
     def started(self, pkg: str) -> Path:
         """Its modification time is the last start of an installed app."""
-        return self.apps_dir() / f"{_safe(pkg)}.started"
+        return self._apps / f"{_safe(pkg)}.started"
 
     def window_state(self) -> Path:
         return self.data_home / "window.json"
@@ -92,7 +114,7 @@ class Paths:
         return self.cache_home / "apk-starter" / "locks" / f"{_safe(pkg)}.lock"
 
     def data(self, pkg: str) -> Path:
-        return self.data_home / "data" / _safe(pkg)
+        return self._data / _safe(pkg)
 
     def logs_dir(self) -> Path:
         return self.data_home / "logs"

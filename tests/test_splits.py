@@ -99,7 +99,7 @@ def bridge(tmp_path, monkeypatch):
     lib = tmp_path / "libberberis_arm64.so"
     lib.write_bytes(b"")
     monkeypatch.setattr(splits, "NATIVE_BRIDGE", lib)
-    monkeypatch.setattr(splits.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(splits, "_machine", lambda: "x86_64")
 
 
 def test_arm_only_app_runs_through_the_native_bridge(tmp_path, bridge):
@@ -122,14 +122,14 @@ def test_32_bit_arm_only_app_is_refused_with_the_bridge(tmp_path, bridge):
 
 
 def test_arm64_runs_natively_on_aarch64(tmp_path, monkeypatch):
-    monkeypatch.setattr(splits.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(splits, "_machine", lambda: "aarch64")
     monkeypatch.setattr(splits, "NATIVE_BRIDGE", tmp_path / "missing.so")
     s = splits.collect([part(tmp_path, "b.apk", files={"lib/arm64-v8a/l.so": b"x", "lib/x86_64/l.so": b"x"})])
     assert splits.primary_abi(splits.abis(s)) == "arm64-v8a" and not splits.translated("arm64-v8a")
 
 
 def test_arm64_part_is_kept_and_x86_only_app_refused_on_aarch64(tmp_path, monkeypatch):
-    monkeypatch.setattr(splits.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(splits, "_machine", lambda: "aarch64")
     monkeypatch.setattr(splits, "NATIVE_BRIDGE", tmp_path / "missing.so")
     s = splits.collect([part(tmp_path, "b.apk"),
                         part(tmp_path, "x.apk", "config.x86_64", files={"lib/x86_64/l.so": b"x"}),
@@ -171,14 +171,14 @@ def test_architecture_line(monkeypatch):
     from apk_starter import splits
     bridge = type("B", (), {"is_file": lambda self: True})()
     monkeypatch.setattr(splits, "NATIVE_BRIDGE", bridge)
-    monkeypatch.setattr(splits.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(splits, "_machine", lambda: "x86_64")
     a = splits.architecture
     assert a(set()) == "Java only"
     assert a({"x86_64"}) == "x86_64"
     assert a({"arm64-v8a"}) == "ARM64 (translated)"
     assert a({"arm64-v8a", "x86_64", "armeabi-v7a"}) == "x86_64 (also contains ARM64)"
     assert a({"armeabi-v7a"}) == "Not supported (armeabi-v7a)"
-    monkeypatch.setattr(splits.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(splits, "_machine", lambda: "aarch64")
     monkeypatch.setattr(splits, "NATIVE_BRIDGE", type("B", (), {"is_file": lambda self: False})())
     assert a({"arm64-v8a"}) == "ARM64"
     assert a({"arm64-v8a", "x86_64"}) == "ARM64 (also contains x86_64)"

@@ -1,6 +1,4 @@
 """Build the android-translation-layer command line, environment and per-app data."""
-import dataclasses
-import hashlib
 import json
 import os
 import re
@@ -12,7 +10,7 @@ from .apkinfo import ApkInfo
 from .errors import UsageError
 from .i18n import _
 from .paths import Paths
-from .settings import load_settings
+from .settings import Settings, load_settings
 
 ATL_BIN = "android-translation-layer"
 ATL_MAX_SDK = 36
@@ -106,7 +104,8 @@ def build_command(paths: Paths, apk_path: Path, *, size: tuple[int, int], sdk: i
     return cmd + atl_args
 
 
-def build_env(paths: Paths, pkg: str, base: Mapping[str, str], profile: Path | None = None) -> dict[str, str]:
+def build_env(paths: Paths, pkg: str, base: Mapping[str, str], profile: Path | None = None,
+              settings: Settings | None = None, skip_natives: bool | None = None) -> dict[str, str]:
     env = dict(base)
     data = paths.data(pkg)
     data.mkdir(parents=True, exist_ok=True)
@@ -120,7 +119,7 @@ def build_env(paths: Paths, pkg: str, base: Mapping[str, str], profile: Path | N
     # ATL otherwise opens and enumerates the APK (and every split) on each start to extract lib/<abi>/*; the
     # marker proves the starter already extracted all of them for exactly these APK files and they are intact
     env.pop("ATL_SKIP_NATIVES_EXTRACTION", None)
-    if dexopt.skip_natives_extraction(paths, pkg):
+    if (dexopt.skip_natives_extraction(paths, pkg) if skip_natives is None else skip_natives):
         env["ATL_SKIP_NATIVES_EXTRACTION"] = "1"
     microg.link_into(paths, pkg)                    # microG: Play Services for every app
     env["ATL_UGLY_ENABLE_WEBVIEW"] = "1"
@@ -129,7 +128,7 @@ def build_env(paths: Paths, pkg: str, base: Mapping[str, str], profile: Path | N
     if base.get("GSK_RENDERER") == "ngl":
         env["GSK_RENDERER"] = "gl"
     env.pop("ATL_SYSTEM_TITLEBAR", None)
-    app = load_settings(paths.settings()).app(pkg)
+    app = (load_settings(paths.settings()) if settings is None else settings).app(pkg)
     env["ATL_TITLEBAR"] = app.titlebar                 # chosen in the window, per app
     env.pop("ATL_DENIED_PERMISSIONS", None)
     if app.denied:                                  # switched off in the window: ATL answers «denied»
@@ -161,6 +160,16 @@ def build_env(paths: Paths, pkg: str, base: Mapping[str, str], profile: Path | N
 CACHE_FORMAT = 3                    # 2: with the permissions, 3: gecko_gpu; older entries are read again
 
 
+def _cache_name(path: str) -> str:
+    """Stable file name for a cache key (FNV-1a 64 bit): the cache file stores the full key and is re-read on a
+    mismatch, so a collision costs a cache miss and never gives another APK's data. Avoids importing hashlib
+    (~15-30 ms in the Flatpak) on every start just to name the file."""
+    h = 0xcbf29ce484222325
+    for b in os.fsencode(path):
+        h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return f"{h:016x}"
+
+
 def cached_apk_info(paths: Paths, apk: Path, lang: str | None,
                     read: Callable[[Path, str | None], ApkInfo]) -> ApkInfo:
     """Like Android's package cache: parse an APK once, keyed by path, size, mtime and language (F182).
@@ -168,7 +177,7 @@ def cached_apk_info(paths: Paths, apk: Path, lang: str | None,
     path = os.path.abspath(apk)
     st = os.stat(path)
     key = [path, st.st_size, st.st_mtime_ns, lang, CACHE_FORMAT]
-    f = paths.cache_home / "apk-starter" / "apkinfo" / (hashlib.sha256(path.encode()).hexdigest()[:32] + ".json")
+    f = paths.cache_home / "apk-starter" / "apkinfo" / (_cache_name(path) + ".json")
     try:
         d = json.loads(f.read_text(encoding="utf-8"))
         if d.pop("key") == key:
@@ -177,7 +186,7 @@ def cached_apk_info(paths: Paths, apk: Path, lang: str | None,
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     info = read(apk, lang)
-    d = {k: v for k, v in dataclasses.asdict(info).items() if k not in ("path", "icon", "link_filters", "share_types")}
+    d = info.as_dict()
     try:
         f.parent.mkdir(parents=True, exist_ok=True)
         tmp = f.with_name(f"{f.name}.{os.getpid()}.tmp")

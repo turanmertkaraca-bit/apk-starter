@@ -4,6 +4,8 @@ import sys
 import time
 from pathlib import Path
 
+from apk_starter import splash
+
 SPLASH = Path(__file__).resolve().parents[1] / "src" / "apk_starter" / "splash.py"
 
 
@@ -26,3 +28,12 @@ def test_splash_exits_quietly_without_display_and_missing_icon(tmp_path):
     assert out.stdout == "" and out.stderr == ""
     assert not ready.exists()
     assert time.monotonic() - began < 5
+
+
+def test_splash_lowers_priority_before_gtk_work(monkeypatch):
+    calls = []
+    monkeypatch.setattr(splash.os, "nice", lambda n: calls.append(("nice", n)))
+    monkeypatch.setattr(splash, "run", lambda argv: calls.append(("run", argv)) or 0)
+    assert splash.main(["--label", "Demo"]) == 0
+    assert calls == [("nice", splash.SPLASH_NICE), ("run", ["--label", "Demo"])]
+    assert splash.SPLASH_NICE > 0
