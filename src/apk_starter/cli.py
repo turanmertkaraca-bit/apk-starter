@@ -1046,7 +1046,7 @@ def _compile_later(paths: Paths, env: Mapping[str, str], locations: list[str],
             working({Path(l).stem: _("Preparing…") for l in eligible[i:] if Path(l).parent == paths.apps_dir()})
         target = dexopt.preferred_filter(loc)
         if target == dexopt.QUICK or (dexopt.app_filter(paths, loc) == target
-                                      and not (target == dexopt.PROFILE and dexopt.profile_stale(paths, loc))):
+                                      and not (target == dexopt.PROFILE and dexopt.profile_learning_due(paths, loc))):
             continue
         try:
             dexopt.compile_app(paths, env, loc, target, idle=True)

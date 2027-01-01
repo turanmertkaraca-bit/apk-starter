@@ -24,8 +24,10 @@ import platform
 import shutil
 import signal
 import stat
+import struct
 import time
 import zipfile
+import zlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 
@@ -44,11 +46,32 @@ PROFILE = "speed-profile"  # Android's background filter for an app with an embe
 PROFILE_ENTRY = "assets/dexopt/baseline.prof"
 PROFILE_META_ENTRY = "assets/dexopt/baseline.profm"
 PROFILE_MAGIC = b"pro\x00"     # every ART profile file starts with this (and the format version "010\0")
-# A runtime profile learned by ProfileSaver is folded into the compiled code in the background when the app
-# ends: the first time as soon as there is one (after the baseline compile), later at most this often so a
-# long-running app does not start an idle dex2oat after every short session (Android's background dexopt is
-# periodic too, and each WhatsApp compile takes ~80 s on the tablet even on two idle threads).
-LEARN_PROFILE_MIN_INTERVAL_S = 12 * 3600
+# ART's compressed profile format v010 (ProfileCompilationInfo::Save in Android 10) starts with a fixed header:
+#   magic "pro\0" (4) | version "010\0" (4) | dex file count u8 (1) |
+#   uncompressed payload size u32le (4) | compressed payload size u32le (4)
+# followed by the zlib stream at byte 17 (the audit of real baseline/runtime profiles confirmed 78 01 there).
+# Newer format versions (015+) have a different header layout; ART here writes v010 and we reject unknown layouts.
+PROFILE_HEADER_SIZE = 17
+# A runtime profile learned by ProfileSaver is folded into the compiled code in idle background dexopt after
+# the app ends. Each WhatsApp compile takes ~80 s on the tablet even on two idle threads (its current profile:
+# ~800 KB raw / ~160 KB compressed, baseline ~366 KB raw), so small rewrites must not trigger it:
+# - the first learned profile is compiled only when it grew by at least 16 KB raw over the embedded baseline
+#   (or the snapshot compiled last), skipping ProfileSaver's tiny churn and no-op rewrites;
+# - later compiles are at least 6 h apart, and happen then only for another >= 16 KB raw of growth; a smaller
+#   real change is still folded in once 48 h have passed (a bounded maximum age, as in Android's periodic
+#   background dexopt). 16 KB is a meaningful fraction of a baseline profile (WhatsApp's is ~366 KB) while
+#   well above a single session's usual noise; 6 h avoids starting an idle compile after each short session;
+#   48 h bounds how long useful new hot code waits when the growth threshold is not reached.
+LEARN_PROFILE_FIRST_RAW_DELTA = 16 * 1024
+LEARN_PROFILE_RAW_DELTA = 16 * 1024
+LEARN_PROFILE_MIN_INTERVAL_S = 6 * 3600
+LEARN_PROFILE_MAX_INTERVAL_S = 48 * 3600
+# ProfileSaver only ever adds methods, so a runtime profile grows without bound over months (and a larger
+# profile makes speed-profile dex2oat slower and its odex larger). After a successful compile of a profile
+# bigger than this (raw/decompressed bytes; the current WhatsApp profile is ~809 KB, its baseline ~366 KB),
+# the runtime file is atomically reset to the APK's embedded baseline so learning starts fresh; the compiled
+# profile is kept as the good-copy fallback. Configurable for tests and future tuning.
+PROFILE_RAW_CAP_BYTES = 1_000_000
 STALE_TMP_S = 3600
 PAUSE_POLL_S = 0.2      # how often a running compile looks whether an app is being started
 # On the 1.9 GB tablet a FULL compile of a large APK (WhatsApp 177 MB: 6+ min, ~800 MB RSS and >1 GB swap on four
@@ -340,6 +363,13 @@ def runtime_profile_path(paths: Paths, location: str) -> Path:
             (cache_file(paths, location).name + ".prof"))
 
 
+def compiled_profile_path(paths: Paths, location: str) -> Path:
+    """Good copy of the profile last compiled successfully for this APK, used as a fallback if the runtime
+    profile ProfileSaver writes is corrupt/truncated (its magic may still be intact after a crash)."""
+    rp = runtime_profile_path(paths, location)
+    return rp.with_name(rp.name + ".compiled")
+
+
 def _baseline_bytes(location: str) -> bytes | None:
     """The APK's embedded baseline profile, or None if it has no readable one."""
     try:
@@ -352,15 +382,74 @@ def _baseline_bytes(location: str) -> bytes | None:
     return data
 
 
+_PROFILE_SUMMARY_CACHE: dict[tuple[str, int, int, int, int], dict | None] = {}
+_PROFILE_SUMMARY_CACHE_MAX = 32
+
+
+def _summarize_profile_bytes(data: bytes) -> dict | None:
+    """Summary of a valid compressed ART v010 profile, else None. Validates the magic/version/header layout
+    and that the zlib payload at PROFILE_HEADER_SIZE inflates completely (truncated or corrupt streams fail)."""
+    if len(data) <= PROFILE_HEADER_SIZE or data[:len(PROFILE_MAGIC)] != PROFILE_MAGIC:
+        return None
+    version = data[4:8]
+    if version not in (b"010\x00", b"500\x00"):
+        return None
+    try:
+        raw_size, comp_size = struct.unpack_from("<II", data, 9)
+    except struct.error:
+        return None
+    payload = data[PROFILE_HEADER_SIZE:]
+    if comp_size and comp_size > len(payload):
+        return None
+    try:
+        inflater = zlib.decompressobj()
+        raw = inflater.decompress(payload)
+        raw += inflater.flush()
+    except zlib.error:
+        return None
+    if not inflater.eof or inflater.unused_data or inflater.unconsumed_tail:
+        return None
+    if raw_size and raw_size != len(raw):
+        return None
+    return {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "raw": len(raw)}
+
+
+def _profile_summary(path: Path) -> dict | None:
+    """{"sha256", "size", "raw"} of a valid ART runtime profile, None if missing, empty, corrupt or
+    truncated. Cached in-process by file identity (size/mtime/ctime/inode) so the hot paths summarize a
+    profile once; the summary is only 3 fields, the profile itself is ~160 KB compressed / ~800 KB raw."""
+    try:
+        with open(path, "rb") as f:
+            st = os.fstat(f.fileno())
+            key = (os.fspath(path), st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+            if key in _PROFILE_SUMMARY_CACHE:
+                cached = _PROFILE_SUMMARY_CACHE[key]
+                return None if cached is None else dict(cached)
+            data = f.read()
+    except OSError:
+        return None
+    summary = _summarize_profile_bytes(data)
+    if len(_PROFILE_SUMMARY_CACHE) >= _PROFILE_SUMMARY_CACHE_MAX:
+        _PROFILE_SUMMARY_CACHE.pop(next(iter(_PROFILE_SUMMARY_CACHE)))
+    _PROFILE_SUMMARY_CACHE[key] = summary
+    return None if summary is None else dict(summary)
+
+
+def _fallback_summary(data: bytes) -> dict:
+    """State summary for an embedded baseline that is not a valid compressed v010 profile (e.g. synthetic
+    fixtures or a newer ART profile version): still identifies the bytes and their size for delta policy."""
+    summary = _summarize_profile_bytes(data)
+    if summary is not None:
+        return summary
+    return {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "raw": len(data)}
+
+
 def _profile_id(path: Path) -> list[int] | None:
-    """Identity of a valid runtime profile file, None if missing, empty or not an ART profile."""
+    """Legacy stat identity [size, mtime_ns] of a valid runtime profile, None if missing/invalid."""
+    if _profile_summary(path) is None:
+        return None
     try:
         st = path.stat()
-        if st.st_size <= 0:
-            return None
-        with open(path, "rb") as f:
-            if f.read(len(PROFILE_MAGIC)) != PROFILE_MAGIC:
-                return None
     except OSError:
         return None
     return [st.st_size, st.st_mtime_ns]
@@ -373,42 +462,56 @@ def _runtime_profile_matches_baseline(path: Path, location: str) -> bool:
         return False
 
 
+def _replace_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
 def _drop_stale_profile(paths: Paths, location: str) -> None:
     """An APK update makes a profile recorded for the previous version invalid (its dex checksums do not
-    match): remove it so the new version starts from its embedded baseline again."""
+    match): remove it (and its good copy) so the new version starts from its embedded baseline again."""
     try:
         state = json.loads(_state_file(paths, location).read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return
     if state.get("apk") != _apk_id(location):
-        with contextlib.suppress(OSError):
-            runtime_profile_path(paths, location).unlink()
+        for path in (runtime_profile_path(paths, location), compiled_profile_path(paths, location)):
+            with contextlib.suppress(OSError):
+                path.unlink()
 
 
 def launch_profile(paths: Paths, location: str) -> Path | None:
     """The runtime profile file ART's ProfileSaver should record into for this start, or None.
     Large apps with an embedded baseline profile start from a copy of that baseline, so ProfileSaver has a
     valid file from the APK's hot methods and only adds what is actually used; the file then accumulates
-    across starts (and is folded into the compiled code, see profile_stale())."""
+    across starts (and is folded into the compiled code, see profile_stale()). A corrupt/truncated runtime
+    profile is replaced by the last good compiled copy, else the embedded baseline."""
     _drop_stale_profile(paths, location)
     path = runtime_profile_path(paths, location)
-    if _profile_id(path) is not None:
+    if _profile_summary(path) is not None:
         # Fast path: already profile-managed. Parsing a 177 MB APK's 17k zip entries in Python inside the
         # Flatpak takes ~1.1 s on the tablet, too much to add to every start just to look for the baseline.
         return path
     if preferred_filter(location) != PROFILE:
         return None
-    data = _baseline_bytes(location)
-    if data is None:
-        return None
+    good = compiled_profile_path(paths, location)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
+        good_bytes = good.read_bytes()
+    except OSError:
+        good_bytes = None
+    if good_bytes is not None and _summarize_profile_bytes(good_bytes) is not None:
+        data = good_bytes
+    else:
+        data = _baseline_bytes(location)
+        if data is None:
+            return None
+    try:
+        _replace_bytes(path, data)
     except OSError:
         return None
-    return path if _profile_id(path) is not None else None
+    return path if _profile_summary(path) is not None else None
 
 
 def _embedded_profile(location: str, dest: Path) -> Path | None:
@@ -427,27 +530,70 @@ def _embedded_profile(location: str, dest: Path) -> Path | None:
     return dest / "baseline.prof"
 
 
-def _extract_profile(location: str, dest: Path, runtime_profile: Path | None = None) -> Path | None:
-    """Write a profile into `dest` for dex2oat's --profile-file. A runtime profile recorded by ART's
-    ProfileSaver (runtime_profile_path()) takes precedence over the embedded baseline profile: it covers the
-    methods actually hot in use. Otherwise extract the APK's embedded baseline profile (and its metadata, if
-    present), which dex2oat reads next to it. None if the APK has no readable profile."""
-    if runtime_profile is not None:
+def _select_profile(location: str, runtime_profile: Path | None,
+                    compiled_profile: Path | None = None) -> dict | None:
+    """Pick the profile to compile from: a valid runtime profile, else the last good compiled copy, else the
+    APK's embedded baseline. Returns its bytes, summary and where it came from; None if there is none."""
+    if compiled_profile is None and runtime_profile is not None:
+        compiled_profile = runtime_profile.with_name(runtime_profile.name + ".compiled")
+    baseline = _baseline_bytes(location)
+    for path, source in ((runtime_profile, "runtime"), (compiled_profile, "compiled")):
+        if path is None:
+            continue
         try:
-            data = runtime_profile.read_bytes()
-            if data.startswith(PROFILE_MAGIC):
-                dest.mkdir(parents=True, exist_ok=True)
-                target = dest / "baseline.prof"
-                target.write_bytes(data)
-                return target
+            data = path.read_bytes()
         except OSError:
-            pass
-    return _embedded_profile(location, dest)
+            continue
+        summary = _summarize_profile_bytes(data)
+        if summary is None:
+            continue
+        return {"data": data, "summary": summary, "source": source,
+                "is_baseline": baseline is not None and data == baseline, "baseline": baseline}
+    if baseline is None:
+        return None
+    return {"data": baseline, "summary": _fallback_summary(baseline), "source": "baseline",
+            "is_baseline": True, "baseline": baseline}
+
+
+def _extract_profile(location: str, dest: Path, runtime_profile: Path | None = None,
+                     compiled_profile: Path | None = None) -> Path | None:
+    """Write a profile into `dest` for dex2oat's --profile-file. A valid runtime profile recorded by ART's
+    ProfileSaver (runtime_profile_path()) takes precedence, then the good compiled copy, then the APK's
+    embedded baseline profile (and its metadata, if present), which dex2oat reads next to it. None if there
+    is no readable profile."""
+    choice = _select_profile(location, runtime_profile, compiled_profile)
+    if choice is None:
+        return None
+    if choice["source"] == "baseline":
+        return _embedded_profile(location, dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    target = dest / "baseline.prof"
+    target.write_bytes(choice["data"])
+    return target
+
+
+def _state_snapshot_raw(location: str, state: Mapping) -> int:
+    """Raw size of the profile compiled last (baseline or runtime), for the growth delta policy. New state
+    carries a snapshot summary; legacy state without one falls back to the profile summary or embedded baseline."""
+    snapshot = state.get("snapshot")
+    if isinstance(snapshot, dict) and isinstance(snapshot.get("raw"), int):
+        return snapshot["raw"]
+    stored = state.get("profile")
+    if isinstance(stored, dict) and isinstance(stored.get("raw"), int):
+        return stored["raw"]
+    baseline = _baseline_bytes(location)
+    if baseline is not None:
+        summary = _summarize_profile_bytes(baseline)
+        return summary["raw"] if summary is not None else len(baseline)
+    return 0
 
 
 def profile_stale(paths: Paths, location: str) -> bool:
     """Whether the app's compiled speed-profile code does not yet include the runtime profile ProfileSaver has
-    recorded since. The app keeps running the current odex; this only asks for an idle background recompile."""
+    recorded since. Compares the profile content (SHA-256 summary), so identical-content rewrites with a new
+    mtime are not stale; legacy state holding [size, mtime_ns] is accepted as up-to-date while the file still
+    has that stat. Corrupt/truncated runtime profiles are not counted as a learned profile (launch/compile
+    replace them from the good copy or baseline)."""
     try:
         state = json.loads(_state_file(paths, location).read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
@@ -456,31 +602,55 @@ def profile_stale(paths: Paths, location: str) -> bool:
             or state.get("filter") != PROFILE or not cache_file(paths, location).is_file()):
         return False
     rp = runtime_profile_path(paths, location)
-    rid = _profile_id(rp)
-    if rid is None or state.get("profile") == rid:
+    summary = _profile_summary(rp)
+    if summary is None:
         return False
-    if state.get("profile") is None and _runtime_profile_matches_baseline(rp, location):
-        return False                  # seeded from the baseline, not enriched by a session yet
+    stored = state.get("profile")
+    if isinstance(stored, list):
+        try:
+            st = rp.stat()
+        except OSError:
+            return False
+        return stored != [st.st_size, st.st_mtime_ns]
+    if isinstance(stored, dict):
+        return stored.get("sha256") != summary["sha256"]
+    if stored is None:
+        snapshot = state.get("snapshot")
+        if isinstance(snapshot, dict):
+            return snapshot.get("sha256") != summary["sha256"]
+        return not _runtime_profile_matches_baseline(rp, location)
     return True
 
 
 def profile_learning_due(paths: Paths, location: str) -> bool:
-    """Whether an idle compile should fold a newly learned runtime profile into the app's compiled code now:
-    right away for the first learned profile after the baseline compile, then at most every
-    LEARN_PROFILE_MIN_INTERVAL_S."""
+    """Whether an idle compile should fold a newly learned runtime profile into the app's compiled code now.
+    First learned profile (state profile None): only when the decompressed size grew by at least
+    LEARN_PROFILE_FIRST_RAW_DELTA over the baseline snapshot, so small first sessions do not trigger an 86 s
+    compile. Later: never more often than LEARN_PROFILE_MIN_INTERVAL_S; after that, meaningful growth
+    (LEARN_PROFILE_RAW_DELTA) compiles, otherwise wait for LEARN_PROFILE_MAX_INTERVAL_S to fold small changes."""
     if not profile_stale(paths, location):        # also checks the state is a current speed-profile compile
         return False
     try:
         state = json.loads(_state_file(paths, location).read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return False
+    rp = runtime_profile_path(paths, location)
+    summary = _profile_summary(rp)
+    if summary is None:
+        return False
+    delta = summary["raw"] - _state_snapshot_raw(location, state)
     if state.get("profile") is None:
-        return True
+        return delta >= LEARN_PROFILE_FIRST_RAW_DELTA
     try:
         last = float(state.get("profile_at", 0))
     except (TypeError, ValueError):
         last = 0
-    return time.time() - last >= LEARN_PROFILE_MIN_INTERVAL_S
+    elapsed = time.time() - last
+    if elapsed < LEARN_PROFILE_MIN_INTERVAL_S:
+        return False
+    if delta >= LEARN_PROFILE_RAW_DELTA:
+        return True
+    return elapsed >= LEARN_PROFILE_MAX_INTERVAL_S
 
 
 def _dex2oat(paths: Paths, env: Mapping[str, str], location: str, context: str, flt: str, idle: bool,
@@ -622,21 +792,56 @@ def _compile_app_now(paths: Paths, env: Mapping[str, str], location: str, flt: s
             return
         _drop_stale_profile(paths, location)
         apk = _apk_id(location)
-        profile = None
+        choice = None
+        runtime_present = False
         if flt == PROFILE:
             rp = runtime_profile_path(paths, location)
-            profile = _profile_id(rp)
-            if profile is not None and _runtime_profile_matches_baseline(rp, location):
-                profile = None            # same code as the embedded baseline: not a learned profile yet
+            runtime_present = rp.exists()
+            good = compiled_profile_path(paths, location)
+            choice = _select_profile(location, rp, good)
+            if choice is not None and runtime_present and choice["source"] != "runtime":
+                # Replace a corrupt/truncated runtime profile with the fallback before dex2oat, so an already
+                # invalid file cannot be passed on even if the compile itself fails.
+                with contextlib.suppress(OSError):
+                    _replace_bytes(rp, choice["data"])
         if _dex2oat(paths, env, location, app_context(paths), flt, idle,
                     keep=(lambda: True) if got else (lambda: app_filter(paths, location) is None),
                     # an urgent compile happens inside the start's urgent() mark (primary app and the microG
                     # packages it loads); it must never pause itself on that mark
                     pausable=not is_urgent):
             state = {"key": app_key(paths), "apk": apk, "filter": flt}
-            if flt == PROFILE:
-                state["profile"] = profile
-                state["profile_at"] = int(time.time()) if profile is not None else 0
+            if flt == PROFILE and choice is not None:
+                data, summary = choice["data"], choice["summary"]
+                baseline = choice["baseline"]
+                rp = runtime_profile_path(paths, location)
+                good = compiled_profile_path(paths, location)
+                # Keep the profile that was actually compiled as the good-copy fallback (atomic rename).
+                with contextlib.suppress(OSError):
+                    _replace_bytes(good, data)
+                if choice["is_baseline"]:
+                    state["profile"] = None
+                    state["profile_at"] = 0
+                    state["snapshot"] = dict(summary)
+                    # Repair a corrupt/invalid runtime profile that was already there (a missing one is seeded
+                    # at the next launch, not resurrected here).
+                    if runtime_present and choice["source"] != "runtime":
+                        with contextlib.suppress(OSError):
+                            _replace_bytes(rp, data)
+                elif summary["raw"] > PROFILE_RAW_CAP_BYTES and baseline is not None:
+                    # Bound growth: after this successful compile, reset ProfileSaver's file to the embedded
+                    # baseline (natural decay) and record that baseline as the compiled snapshot.
+                    state["profile"] = None
+                    state["profile_at"] = 0
+                    state["snapshot"] = _fallback_summary(baseline)
+                    with contextlib.suppress(OSError):
+                        _replace_bytes(rp, baseline)
+                else:
+                    state["profile"] = dict(summary)
+                    state["profile_at"] = int(time.time())
+                    state["snapshot"] = dict(summary)
+                    if runtime_present and choice["source"] == "compiled":
+                        with contextlib.suppress(OSError):
+                            _replace_bytes(rp, data)
             _write(_state_file(paths, location), json.dumps(state))
 
 
@@ -811,6 +1016,6 @@ def stale_installed(paths: Paths) -> list[str]:
         if os.path.isfile(loc):
             target = preferred_filter(loc)
             if target != QUICK and (app_filter(paths, loc) != target
-                                    or (target == PROFILE and profile_stale(paths, loc))):
+                                    or (target == PROFILE and profile_learning_due(paths, loc))):
                 out.append(loc)
     return out

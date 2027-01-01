@@ -1,8 +1,11 @@
 """Ahead-of-time preparation: boot image, app code (dex2oat) and native libraries, like Android's install dexopt."""
+import hashlib
 import json
 import os
+import struct
 import time
 import types
+import zlib
 from pathlib import Path
 
 import pytest
@@ -14,6 +17,21 @@ from apkgen import axml_manifest, make_apk
 
 FAKE = Path(__file__).with_name("fake_art.py")
 PKG = "org.example.demo"
+KIB = 1024
+
+
+def _raw(size: int, seed: bytes = b"method") -> bytes:
+    return (seed * (size // len(seed) + 1))[:size]
+
+
+def _prof(raw: bytes) -> bytes:
+    """A valid compressed ART v010 profile (17-byte header + zlib payload)."""
+    payload = zlib.compress(raw)
+    return b"pro\x00010\0" + bytes([1]) + struct.pack("<II", len(raw), len(payload)) + payload
+
+
+def _prof_size(size: int, seed: bytes = b"method") -> bytes:
+    return _prof(_raw(size, seed))
 
 
 @pytest.fixture
@@ -152,7 +170,7 @@ def test_large_app_with_baseline_profile_gets_speed_profile(art, tmp_path, monke
     monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
     monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
     apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
-                   files={"assets/dexopt/baseline.prof": b"pro\x00010\x00",
+                   files={"assets/dexopt/baseline.prof": _prof(b"baseline"),
                           "assets/dexopt/baseline.profm": b"prm\x00002\x00"})
     loc = str(apk)
     assert dexopt.has_baseline_profile(loc) and dexopt.preferred_filter(loc) == "speed-profile"
@@ -188,7 +206,7 @@ def test_profile_compile_waits_for_more_free_memory(art, tmp_path, monkeypatch):
     monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
     monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 200)
     loc = str(make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
-                       files={"assets/dexopt/baseline.prof": b"prof"}))
+                       files={"assets/dexopt/baseline.prof": _prof(b"baseline")}))
     dexopt.compile_app(art.paths, art.env, loc, "speed-profile", idle=True)
     assert art.calls() == []
     monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 400)
@@ -614,29 +632,58 @@ def test_native_libraries_of_the_abi_atl_picks_with_the_bridge(art, tmp_path, mo
     assert not (lib / "lib0.so").exists()                                          # nothing of the other ABI
 
 
+def test_profile_summary_validates_compressed_v010_payload(tmp_path):
+    raw = _raw(40 * KIB)
+    data = _prof(raw)
+    assert data[:4] == b"pro\x00" and data[4:8] == b"010\x00" and data[9:17] == struct.pack(
+        "<II", len(raw), len(data) - 17)
+    p = tmp_path / "runtime.prof"
+    p.write_bytes(data)
+    summary = dexopt._profile_summary(p)
+    assert summary == {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "raw": len(raw)}
+    # identical-content rewrite (new mtime/ctime, same bytes) keeps the summary; different content invalidates cache
+    os.utime(p, ns=(time.time_ns(), time.time_ns() + 10**9))
+    assert dexopt._profile_summary(p) == summary
+    other = _prof(_raw(40 * KIB, b"other"))
+    p.write_bytes(other)
+    assert dexopt._profile_summary(p)["sha256"] == hashlib.sha256(other).hexdigest()
+    # invalid, truncated and corrupt streams that keep the magic are rejected
+    for bad in (b"", b"pro\x00", data[:17], data[:40], data[:-3], data[:30] + b"\xff" * (len(data) - 30),
+                b"pro\x00010\x00garbage", b"pro\x00010\x00" + b"\x00" * 9 + b"not zlib", data + b"junk",
+                data[:4] + b"999\x00" + data[8:]):
+        p.write_bytes(bad)
+        assert dexopt._profile_summary(p) is None
+    assert dexopt._profile_summary(tmp_path / "missing.prof") is None
+
+
 def test_runtime_profile_overrides_embedded_baseline_profile(art, tmp_path, monkeypatch):
-    import hashlib
     monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
     monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    baseline = _prof_size(20 * KIB, b"embedded-baseline")
+    runtime = _prof_size(40 * KIB, b"runtime-profile-hot-methods")
     apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
-                   files={"assets/dexopt/baseline.prof": b"pro\x00010\x00embedded-baseline"})
+                   files={"assets/dexopt/baseline.prof": baseline})
     loc = str(apk)
     rp = dexopt.runtime_profile_path(art.paths, loc)
     rp.parent.mkdir(parents=True)
-    rp.write_bytes(b"pro\x00010\x00runtime-profile-hot-methods")
+    rp.write_bytes(runtime)
     dexopt.compile_app(art.paths, art.env, loc, "speed-profile", idle=True)
     call = art.calls()[-1]
     assert arg(call, "--profile-file=").endswith("/profile/baseline.prof")
     assert call["profile_files"] == ["baseline.prof"]
-    assert call["profile_sha256"] == hashlib.sha256(b"pro\x00010\x00runtime-profile-hot-methods").hexdigest()
+    assert call["profile_sha256"] == hashlib.sha256(runtime).hexdigest()
     assert dexopt.app_filter(art.paths, loc) == "speed-profile"
+    state = json.loads(dexopt._state_file(art.paths, loc).read_text())
+    assert state["profile"] == dexopt._profile_summary(rp)
+    assert dexopt.compiled_profile_path(art.paths, loc).read_bytes() == runtime
 
 
 def test_empty_runtime_profile_falls_back_to_embedded_baseline_profile(art, tmp_path, monkeypatch):
     monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
     monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    baseline = _prof_size(20 * KIB)
     apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
-                   files={"assets/dexopt/baseline.prof": b"pro\x00010\x00"})
+                   files={"assets/dexopt/baseline.prof": baseline})
     loc = str(apk)
     rp = dexopt.runtime_profile_path(art.paths, loc)
     rp.parent.mkdir(parents=True)
@@ -644,17 +691,19 @@ def test_empty_runtime_profile_falls_back_to_embedded_baseline_profile(art, tmp_
     dexopt.compile_app(art.paths, art.env, loc, "speed-profile", idle=True)
     call = art.calls()[-1]
     assert call["profile_files"] == ["baseline.prof"]
+    assert call["profile_sha256"] == hashlib.sha256(baseline).hexdigest()
+    assert rp.read_bytes() == baseline                 # corrupt/empty runtime profile repaired
 
 
 def test_launch_profile_seeds_baseline_and_keeps_learned_data(art, tmp_path, monkeypatch):
     monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
-    baseline = b"pro\x00010\x00baseline-methods"
+    baseline = _prof_size(20 * KIB, b"baseline-methods")
     apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
                    files={"assets/dexopt/baseline.prof": baseline})
     loc = str(apk)
     rp = dexopt.runtime_profile_path(art.paths, loc)
     assert dexopt.launch_profile(art.paths, loc) == rp and rp.read_bytes() == baseline
-    learned = b"pro\x00010\x00learned-methods"
+    learned = _prof_size(40 * KIB, b"learned-methods")
     rp.write_bytes(learned)
     assert dexopt.launch_profile(art.paths, loc) == rp and rp.read_bytes() == learned
     noprofile = make_apk(tmp_path / "big2.apk", manifest=axml_manifest())
@@ -662,13 +711,15 @@ def test_launch_profile_seeds_baseline_and_keeps_learned_data(art, tmp_path, mon
     corrupt = dexopt.runtime_profile_path(art.paths, loc)
     corrupt.write_bytes(b"not a profile")
     assert dexopt.launch_profile(art.paths, loc) == corrupt and corrupt.read_bytes() == baseline
+    # truncated with valid magic is also repaired
+    corrupt.write_bytes(learned[:30])
+    assert dexopt.launch_profile(art.paths, loc) == corrupt and corrupt.read_bytes() == baseline
 
 
 def test_learned_runtime_profile_triggers_idle_recompile_and_throttles(art, tmp_path, monkeypatch):
-    import hashlib
     monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
     monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
-    baseline = b"pro\x00010\x00baseline"
+    baseline = _prof_size(20 * KIB, b"baseline")
     apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
                    files={"assets/dexopt/baseline.prof": baseline})
     apps = art.paths.apps_dir()
@@ -678,14 +729,20 @@ def test_learned_runtime_profile_triggers_idle_recompile_and_throttles(art, tmp_
     (apps / "org.example.big.json").write_text(json.dumps({"package": "org.example.big"}))
     loc = str(installed)
     rp = dexopt.runtime_profile_path(art.paths, loc)
+    state_file = dexopt._state_file(art.paths, loc)
     dexopt.compile_app(art.paths, art.env, loc, "speed-profile", idle=True)
     assert art.calls()[-1]["profile_sha256"] == hashlib.sha256(baseline).hexdigest()
     assert not dexopt.profile_stale(art.paths, loc)
     # a start seeds the file with the baseline: still the same code, no recompile
     assert dexopt.launch_profile(art.paths, loc) == rp
     assert not dexopt.profile_stale(art.paths, loc) and not dexopt.profile_learning_due(art.paths, loc)
-    # ProfileSaver merges what a session used: the first learned profile is compiled right away after the app ends
-    learned = b"pro\x00010\x00baseline+used"
+    # small first-session growth is not worth an 86 s compile
+    tiny = _prof_size(20 * KIB + 8 * KIB, b"tiny")
+    rp.write_bytes(tiny)
+    assert dexopt.profile_stale(art.paths, loc) and not dexopt.profile_learning_due(art.paths, loc)
+    assert dexopt.stale_installed(art.paths) == []
+    # meaningful growth is compiled right away after the app ends
+    learned = _prof_size(20 * KIB + 20 * KIB, b"learned")
     rp.write_bytes(learned)
     assert dexopt.profile_stale(art.paths, loc) and dexopt.profile_learning_due(art.paths, loc)
     assert dexopt.stale_installed(art.paths) == [loc]
@@ -694,56 +751,190 @@ def test_learned_runtime_profile_triggers_idle_recompile_and_throttles(art, tmp_
     assert call["sched_idle"] and call["profile_sha256"] == hashlib.sha256(learned).hexdigest()
     assert not dexopt.profile_stale(art.paths, loc) and not dexopt.profile_learning_due(art.paths, loc)
     assert dexopt.stale_installed(art.paths) == []
-    # another session learns more: kept for the next start, but background compilation waits 12 h
-    rp.write_bytes(b"pro\x00010\x00baseline+used+more")
-    assert dexopt.profile_stale(art.paths, loc) and not dexopt.profile_learning_due(art.paths, loc)
-    state_file = dexopt._state_file(art.paths, loc)
     state = json.loads(state_file.read_text())
+    assert state["profile"] == dexopt._profile_summary(rp)
+    assert state["snapshot"]["raw"] == 40 * KIB
+    assert dexopt.compiled_profile_path(art.paths, loc).read_bytes() == learned
+    # identical-content rewrite (new mtime) is not stale
+    rp.write_bytes(learned)
+    os.utime(rp, ns=(time.time_ns(), time.time_ns() + 10**9))
+    assert not dexopt.profile_stale(art.paths, loc) and not dexopt.profile_learning_due(art.paths, loc)
+    # a small real change waits: not before 6 h, and then until 48 h unless it grew by 16 KB raw
+    small = _prof_size(40 * KIB + 2 * KIB, b"small-change")
+    rp.write_bytes(small)
+    assert dexopt.profile_stale(art.paths, loc) and not dexopt.profile_learning_due(art.paths, loc)
+    state = json.loads(state_file.read_text())
+    state["profile_at"] -= dexopt.LEARN_PROFILE_MIN_INTERVAL_S + 1
+    state_file.write_text(json.dumps(state))
+    assert not dexopt.profile_learning_due(art.paths, loc)      # past min, below delta and max
+    state["profile_at"] -= dexopt.LEARN_PROFILE_MAX_INTERVAL_S + 1
+    state_file.write_text(json.dumps(state))
+    assert dexopt.profile_learning_due(art.paths, loc)          # max age folds small changes
+    # meaningful growth still respects the 6 h minimum interval
+    bigger = _prof_size(40 * KIB + 20 * KIB, b"bigger")
+    rp.write_bytes(bigger)
+    state["profile_at"] = int(time.time())
+    state_file.write_text(json.dumps(state))
+    assert not dexopt.profile_learning_due(art.paths, loc)
     state["profile_at"] -= dexopt.LEARN_PROFILE_MIN_INTERVAL_S + 1
     state_file.write_text(json.dumps(state))
     assert dexopt.profile_learning_due(art.paths, loc)
 
 
 def test_apk_update_drops_runtime_profile_and_compile_falls_back_to_baseline(art, tmp_path, monkeypatch):
-    import hashlib
     monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
     monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
-    baseline = b"pro\x00010\x00baseline-v1"
+    baseline = _prof_size(20 * KIB, b"baseline-v1")
     apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
                    files={"assets/dexopt/baseline.prof": baseline})
     loc = str(apk)
     rp = dexopt.runtime_profile_path(art.paths, loc)
     assert dexopt.launch_profile(art.paths, loc) == rp
-    rp.write_bytes(b"pro\x00010\x00learned-v1")
+    rp.write_bytes(_prof_size(40 * KIB, b"learned-v1"))
     dexopt.compile_app(art.paths, art.env, loc, "speed-profile")
     assert dexopt.app_filter(art.paths, loc) == "speed-profile"
+    assert dexopt.compiled_profile_path(art.paths, loc).is_file()
     # the APK is replaced: the runtime profile belongs to the old dex checksums
     time.sleep(0.01)
+    baseline2 = _prof_size(20 * KIB, b"baseline-v2")
     updated = make_apk(tmp_path / "updated.apk", manifest=axml_manifest(),
-                       files={"assets/dexopt/baseline.prof": b"pro\x00010\x00baseline-v2"})
+                       files={"assets/dexopt/baseline.prof": baseline2})
     Path(loc).write_bytes(updated.read_bytes())
     os.utime(loc, ns=(time.time_ns(), time.time_ns()))
     n = len(art.calls())
     dexopt.compile_app(art.paths, art.env, loc, "speed-profile")
     calls = art.calls()[n:]
-    assert len(calls) == 1 and calls[0]["profile_sha256"] == hashlib.sha256(b"pro\x00010\x00baseline-v2").hexdigest()
-    assert not rp.exists()                     # the old profile was dropped before compiling
+    assert len(calls) == 1 and calls[0]["profile_sha256"] == hashlib.sha256(baseline2).hexdigest()
+    assert not rp.exists()                     # old runtime profile dropped before compiling (not resurrected)
+    assert dexopt.compiled_profile_path(art.paths, loc).read_bytes() == baseline2
     assert dexopt.launch_profile(art.paths, loc) == rp
-    assert rp.read_bytes() == b"pro\x00010\x00baseline-v2"
+    assert rp.read_bytes() == baseline2
 
 
 def test_corrupt_runtime_profile_falls_back_to_embedded_baseline(art, tmp_path, monkeypatch):
-    import hashlib
     monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
     monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    baseline = _prof_size(20 * KIB, b"baseline")
     apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
-                   files={"assets/dexopt/baseline.prof": b"pro\x00010\x00baseline"})
+                   files={"assets/dexopt/baseline.prof": baseline})
     loc = str(apk)
     rp = dexopt.runtime_profile_path(art.paths, loc)
     rp.parent.mkdir(parents=True)
     rp.write_bytes(b"garbage")
     dexopt.compile_app(art.paths, art.env, loc, "speed-profile")
-    assert art.calls()[-1]["profile_sha256"] == hashlib.sha256(b"pro\x00010\x00baseline").hexdigest()
+    assert art.calls()[-1]["profile_sha256"] == hashlib.sha256(baseline).hexdigest()
+    assert rp.read_bytes() == baseline         # corrupt runtime profile repaired from baseline
+    # truncated but still starting with the profile magic is rejected too
+    rp.write_bytes(_prof_size(30 * KIB)[:30])
+    assert dexopt._profile_summary(rp) is None
+    dexopt.compile_app(art.paths, art.env, loc, "speed-profile")
+    assert art.calls()[-1]["profile_sha256"] == hashlib.sha256(baseline).hexdigest()
+    assert rp.read_bytes() == baseline
+
+
+def test_corrupt_runtime_profile_falls_back_to_good_copy_and_restores_it(art, tmp_path, monkeypatch):
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    baseline = _prof_size(20 * KIB, b"baseline")
+    learned = _prof_size(40 * KIB, b"learned-good")
+    apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
+                   files={"assets/dexopt/baseline.prof": baseline})
+    loc = str(apk)
+    rp = dexopt.runtime_profile_path(art.paths, loc)
+    good = dexopt.compiled_profile_path(art.paths, loc)
+    dexopt.compile_app(art.paths, art.env, loc, "speed-profile")
+    rp.write_bytes(learned)
+    dexopt.compile_app(art.paths, art.env, loc, "speed-profile")
+    assert good.read_bytes() == learned
+    # corrupt runtime (still valid magic header prefix): launch restores the good compiled copy
+    rp.write_bytes(learned[:30])
+    assert dexopt.launch_profile(art.paths, loc) == rp and rp.read_bytes() == learned
+    # and a compile falls back to the good copy instead of baseline, restoring the runtime file
+    rp.write_bytes(learned[:30])
+    dexopt.compile_app(art.paths, art.env, loc, "speed-profile")
+    call = art.calls()[-1]
+    assert call["profile_sha256"] == hashlib.sha256(learned).hexdigest()
+    assert rp.read_bytes() == learned and good.read_bytes() == learned
+    assert not dexopt.profile_stale(art.paths, loc) and not dexopt.profile_learning_due(art.paths, loc)
+
+
+def test_oversized_runtime_profile_resets_to_baseline_after_compile(art, tmp_path, monkeypatch):
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    monkeypatch.setattr(dexopt, "PROFILE_RAW_CAP_BYTES", 50 * KIB)
+    baseline = _prof_size(20 * KIB, b"baseline")
+    oversized = _prof_size(80 * KIB, b"oversized")
+    apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
+                   files={"assets/dexopt/baseline.prof": baseline})
+    apps = art.paths.apps_dir()
+    apps.mkdir(parents=True)
+    installed = apps / "org.example.big.apk"
+    installed.write_bytes(apk.read_bytes())
+    (apps / "org.example.big.json").write_text(json.dumps({"package": "org.example.big"}))
+    loc = str(installed)
+    rp = dexopt.runtime_profile_path(art.paths, loc)
+    good = dexopt.compiled_profile_path(art.paths, loc)
+    dexopt.compile_app(art.paths, art.env, loc, "speed-profile", idle=True)
+    rp.write_bytes(oversized)
+    assert dexopt.profile_stale(art.paths, loc) and dexopt.profile_learning_due(art.paths, loc)
+    dexopt.compile_app(art.paths, art.env, loc, "speed-profile", idle=True)
+    assert art.calls()[-1]["profile_sha256"] == hashlib.sha256(oversized).hexdigest()
+    assert good.read_bytes() == oversized              # good copy preserved
+    assert rp.read_bytes() == baseline                 # runtime profile reset for natural decay
+    state = json.loads(dexopt._state_file(art.paths, loc).read_text())
+    assert state["profile"] is None
+    assert state["snapshot"] == dexopt._profile_summary(rp)
+    assert not dexopt.profile_stale(art.paths, loc) and not dexopt.profile_learning_due(art.paths, loc)
+    assert dexopt.stale_installed(art.paths) == []
+    assert dexopt.launch_profile(art.paths, loc) == rp and rp.read_bytes() == baseline
+    # fresh learning after the reset must again cross the first-profile threshold
+    rp.write_bytes(_prof_size(20 * KIB + 8 * KIB, b"tiny-after-reset"))
+    assert dexopt.profile_stale(art.paths, loc) and not dexopt.profile_learning_due(art.paths, loc)
+
+
+def test_first_learned_profile_needs_meaningful_raw_growth(art, tmp_path, monkeypatch):
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    baseline = _prof_size(20 * KIB, b"baseline")
+    apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
+                   files={"assets/dexopt/baseline.prof": baseline})
+    loc = str(apk)
+    rp = dexopt.runtime_profile_path(art.paths, loc)
+    dexopt.compile_app(art.paths, art.env, loc, "speed-profile", idle=True)
+    dexopt.launch_profile(art.paths, loc)
+    # different content with the same raw size: stale, but zero growth is not worth compiling
+    rp.write_bytes(_prof_size(20 * KIB, b"different-content"))
+    assert dexopt.profile_stale(art.paths, loc) and not dexopt.profile_learning_due(art.paths, loc)
+    rp.write_bytes(_prof_size(20 * KIB + 16 * KIB - 1, b"nearly"))
+    assert not dexopt.profile_learning_due(art.paths, loc)
+    rp.write_bytes(_prof_size(20 * KIB + 16 * KIB, b"enough"))
+    assert dexopt.profile_learning_due(art.paths, loc)
+
+
+def test_legacy_state_profile_stat_is_up_to_date_until_rewrite(art, tmp_path, monkeypatch):
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    baseline = _prof_size(20 * KIB, b"baseline")
+    learned = _prof_size(40 * KIB, b"legacy-learned")
+    apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
+                   files={"assets/dexopt/baseline.prof": baseline})
+    loc = str(apk)
+    rp = dexopt.runtime_profile_path(art.paths, loc)
+    dexopt.compile_app(art.paths, art.env, loc, "speed-profile", idle=True)
+    rp.write_bytes(learned)
+    st = rp.stat()
+    state_file = dexopt._state_file(art.paths, loc)
+    state = json.loads(state_file.read_text())
+    state["profile"] = [st.st_size, st.st_mtime_ns]          # old schema: stat identity, no snapshot
+    state.pop("snapshot", None)
+    state_file.write_text(json.dumps(state))
+    assert not dexopt.profile_stale(art.paths, loc) and not dexopt.profile_learning_due(art.paths, loc)
+    # next rewrite invalidates the legacy stat identity; learning uses the embedded baseline snapshot
+    os.utime(rp, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+    assert dexopt.profile_stale(art.paths, loc)
+    state["profile_at"] = int(time.time())
+    state_file.write_text(json.dumps(state))
+    assert not dexopt.profile_learning_due(art.paths, loc)
 
 
 def test_profile_fast_paths_do_not_open_the_apk_zip(art, tmp_path, monkeypatch):
@@ -751,13 +942,14 @@ def test_profile_fast_paths_do_not_open_the_apk_zip(art, tmp_path, monkeypatch):
     177 MB APK (parsing its 17k zip central directory entries costs ~1.1 s inside the Flatpak on the tablet)."""
     monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
     monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    baseline = _prof_size(20 * KIB, b"baseline")
     apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
-                   files={"assets/dexopt/baseline.prof": b"pro\x00010\x00baseline"})
+                   files={"assets/dexopt/baseline.prof": baseline})
     loc = str(apk)
     rp = dexopt.launch_profile(art.paths, loc)             # seeds once (opens the APK)
     assert rp is not None
     dexopt.compile_app(art.paths, art.env, loc, "speed-profile")
-    rp.write_bytes(b"pro\x00010\x00learned")
+    rp.write_bytes(_prof_size(40 * KIB, b"learned"))
     real, real_baseline = dexopt.preferred_filter, dexopt.has_baseline_profile
     monkeypatch.setattr(dexopt, "preferred_filter", lambda _l: (_ for _ in ()).throw(AssertionError("zip")))
     monkeypatch.setattr(dexopt, "has_baseline_profile", lambda _l: (_ for _ in ()).throw(AssertionError("zip")))

@@ -1,5 +1,6 @@
 import gzip
 import json
+import struct
 import tarfile
 import time
 import os
@@ -7,6 +8,7 @@ import re
 import subprocess
 import sys
 import types
+import zlib
 from pathlib import Path
 
 import pytest
@@ -27,6 +29,21 @@ PKG = "org.example.demo"
 DEX = b"dex\n035\0" + bytes(24) + (0x70).to_bytes(4, "little") + (0x70).to_bytes(4, "little") + \
     (0x12345678).to_bytes(4, "little") + bytes(0x70 - 44)
 DEFAULT_ICON = b"<svg/>"
+KIB = 1024
+
+
+def _raw(size: int, seed: bytes = b"method") -> bytes:
+    return (seed * (size // len(seed) + 1))[:size]
+
+
+def _prof(raw: bytes) -> bytes:
+    """A valid compressed ART v010 profile (17-byte header + zlib payload)."""
+    payload = zlib.compress(raw)
+    return b"pro\x00010\0" + bytes([1]) + struct.pack("<II", len(raw), len(payload)) + payload
+
+
+def _prof_size(size: int, seed: bytes = b"method") -> bytes:
+    return _prof(_raw(size, seed))
 
 
 class PortalUnavailable(StarterError):
@@ -1224,7 +1241,7 @@ def test_installing_a_large_app_with_baseline_profile_uses_speed_profile(box, mo
     from apk_starter import dexopt
     monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
     apk = make_apk(box.tmp / "profile.apk", manifest=axml_manifest(),
-                   files={"assets/dexopt/baseline.prof": b"pro\x00010\x00"})
+                   files={"assets/dexopt/baseline.prof": _prof_size(20 * KIB, b"baseline")})
     assert main(["--install", str(apk)], env=box.env) == 0
     app_calls = [c for c in box.art() if c["prog"] == "dex2oat" and _dex(c).endswith(f"{PKG}.apk")]
     assert [_flt(c) for c in app_calls] == ["speed-profile"]
@@ -1236,7 +1253,8 @@ def test_start_learns_a_runtime_profile_and_compiles_it_idle_after_exit(box, mon
     from apk_starter.paths import Paths
     monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
     monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
-    baseline = b"pro\x00010\x00baseline"
+    baseline = _prof_size(20 * KIB, b"baseline")
+    learned = _prof_size(40 * KIB, b"baseline+used")
     apk = make_apk(box.tmp / "profile.apk", manifest=axml_manifest(),
                    files={"assets/dexopt/baseline.prof": baseline})
     assert main(["--install", str(apk)], env=box.env) == 0
@@ -1253,13 +1271,13 @@ def test_start_learns_a_runtime_profile_and_compiles_it_idle_after_exit(box, mon
     assert rp.read_bytes() == baseline
     assert "Preparing" not in capsys.readouterr().err      # seeded baseline, nothing learned: no recompile
     # ProfileSaver records what the session used: the next start leaves a changed profile, compiled after exit
-    rp.write_bytes(b"pro\x00010\x00baseline+used")
+    rp.write_bytes(learned)
     n = len(box.art())
     assert main([PKG], env=box.env) == 0
     calls = [c for c in box.art()[n:] if c["prog"] == "dex2oat"]
     assert len(calls) == 1
     assert "--compiler-filter=speed-profile" in calls[0]["args"]
-    assert calls[0]["sched_idle"] and calls[0]["profile_sha256"] == hashlib.sha256(b"pro\x00010\x00baseline+used").hexdigest()
+    assert calls[0]["sched_idle"] and calls[0]["profile_sha256"] == hashlib.sha256(learned).hexdigest()
     assert not dexopt.profile_stale(paths, loc)
     assert "Preparing apps for this computer" in capsys.readouterr().err
     # an app without a baseline profile gets no profile path and no ProfileSaver arguments
@@ -1276,7 +1294,7 @@ def test_window_rebuild_prepares_a_stale_large_profile_app_in_the_background(box
     monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
     monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
     apk = make_apk(box.tmp / "profile.apk", manifest=axml_manifest(),
-                   files={"assets/dexopt/baseline.prof": b"pro\x00010\x00"})
+                   files={"assets/dexopt/baseline.prof": _prof_size(20 * KIB, b"baseline")})
     assert main(["--install", str(apk)], env=box.env) == 0
     box.info.write_text("[Instance]\napp-commit=bbbb\n")
     n = len(box.art())
@@ -1285,3 +1303,40 @@ def test_window_rebuild_prepares_a_stale_large_profile_app_in_the_background(box
     assert [_flt(c) for c in calls] == ["speed-profile"]
     assert calls[0]["sched_idle"] and calls[0]["profile_exists"]
     assert dexopt.app_filter(Paths.from_env(box.env), str(Paths.from_env(box.env).apk(PKG))) == "speed-profile"
+
+
+def test_management_window_and_compile_later_respect_profile_learning_policy(box, monkeypatch):
+    from apk_starter import dexopt
+    from apk_starter.cli import _compile_later, prepare_all
+    from apk_starter.paths import Paths
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    baseline = _prof_size(20 * KIB, b"baseline")
+    apk = make_apk(box.tmp / "profile.apk", manifest=axml_manifest(),
+                   files={"assets/dexopt/baseline.prof": baseline})
+    assert main(["--install", str(apk)], env=box.env) == 0
+    paths = Paths.from_env(box.env)
+    loc = str(paths.apk(PKG))
+    rp = dexopt.runtime_profile_path(paths, loc)
+    assert dexopt.app_filter(paths, loc) == "speed-profile"
+    # tiny runtime growth: stale content, but neither stale_installed nor _compile_later/window may compile it
+    rp.write_bytes(_prof_size(20 * KIB + 8 * KIB, b"small-change"))
+    assert dexopt.profile_stale(paths, loc) and not dexopt.profile_learning_due(paths, loc)
+    assert dexopt.stale_installed(paths) == []
+    n = len(box.art())
+    _compile_later(paths, box.env, [loc])
+    prepare_all(paths, box.env, lambda _t: None)
+    assert [c for c in box.art()[n:] if c["prog"] == "dex2oat"] == []
+    # meaningful growth: both the window preparation and explicit background compile run speed-profile
+    rp.write_bytes(_prof_size(40 * KIB, b"meaningful"))
+    assert dexopt.stale_installed(paths) == [loc]
+    prepare_all(paths, box.env, lambda _t: None)
+    calls = [c for c in box.art()[n:] if c["prog"] == "dex2oat" and _dex(c).endswith(f"{PKG}.apk")]
+    assert [_flt(c) for c in calls] == ["speed-profile"] and calls[0]["sched_idle"]
+    assert dexopt.compiled_profile_path(paths, loc).is_file()
+    # after the compile small rewrites are throttled again
+    rp.write_bytes(_prof_size(40 * KIB + 2 * KIB, b"after-compile"))
+    assert dexopt.profile_stale(paths, loc) and not dexopt.profile_learning_due(paths, loc)
+    m = len(box.art())
+    _compile_later(paths, box.env, [loc])
+    assert [c for c in box.art()[m:] if c["prog"] == "dex2oat"] == []
