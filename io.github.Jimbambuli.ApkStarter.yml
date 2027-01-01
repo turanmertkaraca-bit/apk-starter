@@ -306,7 +306,7 @@ modules:
       - type: git
         url: https://github.com/turanmertkaraca-bit/android_translation_layer.git
         branch: sprint/atl-sprint-fixes
-        commit: ef5d0a609eeff0df8743c78931953be3384088a1
+        commit: 4cc2b5db8172e4a33bd417e8dbdc78e2fe485373
 
   # atl-doctor (public, fixed commit): JVMTI agent and trace counter for Log/Debug, its Python package for the
   # Debug recorder and packer (`atl-doctor pack`), and the stub list of exactly this ATL (for stub hits). The whole
@@ -331,7 +331,7 @@ modules:
         commit: 4a7598ce4ce571ffe7a2599ccacdeaab067e28d0
       - type: git
         url: https://github.com/turanmertkaraca-bit/android_translation_layer.git
-        commit: ef5d0a609eeff0df8743c78931953be3384088a1
+        commit: 4cc2b5db8172e4a33bd417e8dbdc78e2fe485373
         dest: atl-src
 
   - name: apk-starter
