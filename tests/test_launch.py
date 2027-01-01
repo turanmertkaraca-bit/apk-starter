@@ -198,3 +198,30 @@ def test_command_and_env_with_profile(tmp_path):
     env = build_env(p, "org.example.demo", {"ATL_PROFILE_PATH": "/leak"}, profile=profile)
     assert env["ATL_PROFILE_PATH"] == str(profile)
     assert "ATL_PROFILE_PATH" not in build_env(p, "org.example.demo", {"ATL_PROFILE_PATH": "/leak"})
+
+
+def test_profile_args_without_a_primary_profile(tmp_path):
+    p = Paths(tmp_path / "d", tmp_path / "c", Path("/app"))
+    cmd = build_command(p, Path("/a/org.example.demo.apk"), size=(800, 600), sdk=None, atl_args=[],
+                        app_id="a.b", profile=None, profile_args=True)
+    assert "-Xjitsaveprofilinginfo" in cmd and "-Xps-min-save-period-ms:15000" in cmd
+    plain = build_command(p, Path("/a/org.example.demo.apk"), size=(800, 600), sdk=None, atl_args=[],
+                          app_id="a.b", profile=None, profile_args=False)
+    assert "-Xjitsaveprofilinginfo" not in plain
+
+
+def test_atl_profile_dir_env_for_microg_profiles_and_cleanup(tmp_path):
+    p = Paths(tmp_path / "d", tmp_path / "c", Path("/app"))
+    assert "ATL_PROFILE_DIR" not in build_env(p, "org.example.demo", {"ATL_PROFILE_DIR": "/leak"})
+    profile = dexopt.microg_profile_path(p, "com.google.android.gms")
+    profile.parent.mkdir(parents=True)
+    profile.write_bytes(b"")
+    assert "ATL_PROFILE_DIR" not in build_env(p, "org.example.demo", {"ATL_PROFILE_DIR": "/leak"})
+    profile.write_bytes(b"profile-data")
+    env = build_env(p, "org.example.demo", {"ATL_PROFILE_DIR": "/leak"})
+    assert env["ATL_PROFILE_DIR"] == str(dexopt.profiles_dir(p))
+    # a primary profile alone does not set the microG directory
+    profile.unlink()
+    env = build_env(p, "org.example.demo", {"ATL_PROFILE_DIR": "/leak"},
+                    profile=dexopt.runtime_profile_path(p, "/a/org.example.demo.apk"))
+    assert "ATL_PROFILE_DIR" not in env and env["ATL_PROFILE_PATH"].endswith(".prof")

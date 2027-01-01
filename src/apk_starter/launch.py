@@ -88,7 +88,7 @@ PROFILE_ART_ARGS = ("-X", "-Xjitsaveprofilinginfo",
 
 def build_command(paths: Paths, apk_path: Path, *, size: tuple[int, int], sdk: int | None,
                   atl_args: list[str], app_id: str, splits: list[Path] = (),
-                  profile: Path | None = None) -> list[str]:
+                  profile: Path | None = None, profile_args: bool = False) -> list[str]:
     # the configuration parts of a split APK after the base: ATL loads them like Android's splitSourceDirs
     cmd = [ATL_BIN, str(apk_path), *map(str, splits), "-w", str(size[0]), "-h", str(size[1])]
     if sdk is not None:
@@ -101,7 +101,7 @@ def build_command(paths: Paths, apk_path: Path, *, size: tuple[int, int], sdk: i
                 "-X", "-Djavax.net.ssl.trustStoreType=AndroidCAStore"]
     else:
         cmd += ["-X", f"-Djavax.net.ssl.trustStore={paths.cacerts()}"]
-    if profile is not None:
+    if profile is not None or profile_args:
         cmd += list(PROFILE_ART_ARGS)
     return cmd + atl_args
 
@@ -114,6 +114,9 @@ def build_env(paths: Paths, pkg: str, base: Mapping[str, str], profile: Path | N
     env.pop("ATL_PROFILE_PATH", None)
     if profile is not None:                         # ATL registers it with VMRuntime.registerAppInfo() for ProfileSaver
         env["ATL_PROFILE_PATH"] = str(profile)
+    env.pop("ATL_PROFILE_DIR", None)                # microG packages loaded into the app get <dir>/<package>.prof
+    if dexopt.microg_profiles_configured(paths):
+        env["ATL_PROFILE_DIR"] = str(dexopt.profiles_dir(paths))
     # ATL otherwise opens and enumerates the APK (and every split) on each start to extract lib/<abi>/*; the
     # marker proves the starter already extracted all of them for exactly these APK files and they are intact
     env.pop("ATL_SKIP_NATIVES_EXTRACTION", None)

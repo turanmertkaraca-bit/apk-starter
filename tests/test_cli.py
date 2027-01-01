@@ -1340,3 +1340,86 @@ def test_management_window_and_compile_later_respect_profile_learning_policy(box
     m = len(box.art())
     _compile_later(paths, box.env, [loc])
     assert [c for c in box.art()[m:] if c["prog"] == "dex2oat"] == []
+
+
+def _install_microg_gms(box, baseline=None):
+    from apk_starter.paths import Paths
+    paths = Paths.from_env(box.env)
+    apps = paths.apps_dir()
+    apps.mkdir(parents=True, exist_ok=True)
+    files = {"assets/dexopt/baseline.prof": baseline} if baseline is not None else None
+    gms = make_apk(apps / "com.google.android.gms.apk",
+                   manifest=axml_manifest(package="com.google.android.gms"), files=files)
+    return paths, gms
+
+
+def test_start_seeds_microg_profile_and_enables_profile_saver_without_primary_profile(box):
+    """A game/app with GMS and no baseline of its own still gets ProfileSaver arguments for the microG profile,
+    and the GMS runtime profile is seeded atomically from its embedded baseline before ATL loads it."""
+    from apk_starter.paths import Paths
+    baseline = _prof_size(20 * KIB, b"gms-baseline")
+    paths, _gms = _install_microg_gms(box, baseline)
+    apk = make_apk(box.tmp / "gmsapp.apk", manifest=axml_manifest(meta_data=["com.google.android.gms.version"]))
+    assert main(["--install", str(apk)], env=box.env) == 0
+    profile = dexopt.profiles_dir(paths) / "com.google.android.gms.prof"
+    assert not profile.exists()
+    assert main([PKG], env={**box.env, "ATL_PROFILE_DIR": "/leak"}) == 0
+    rec = json.loads(box.record.read_text())
+    assert rec["profile_path"] is None
+    assert rec["profile_dir"] == str(dexopt.profiles_dir(paths))
+    assert "-Xjitsaveprofilinginfo" in rec["argv"] and "-Xps-min-save-period-ms:15000" in rec["argv"]
+    assert rec["argv"][rec["argv"].index("-Xjitsaveprofilinginfo") - 1] == "-X"
+    assert profile.read_bytes() == baseline
+
+
+def test_start_without_microg_profiles_removes_inherited_profile_dir(box):
+    assert main(["--install", str(box.apk)], env=box.env) == 0
+    assert main([PKG], env={**box.env, "ATL_PROFILE_DIR": "/leak"}) == 0
+    rec = json.loads(box.record.read_text())
+    assert rec["profile_path"] is None and rec["profile_dir"] is None
+    assert "-Xjitsaveprofilinginfo" not in rec["argv"]
+
+
+def test_after_exit_compiles_due_microg_profile_idle(box, monkeypatch, capsys):
+    import hashlib
+    from apk_starter.paths import Paths
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    baseline = _prof_size(20 * KIB, b"gms-baseline")
+    paths, gms = _install_microg_gms(box, baseline)
+    apk = make_apk(box.tmp / "gmsapp.apk", manifest=axml_manifest(meta_data=["com.google.android.gms.version"]))
+    assert main(["--install", str(apk)], env=box.env) == 0
+    # the service was prepared with speed-profile (as microG setup does for a large GMS APK with baseline)
+    profile = dexopt.microg_profile_path(paths, "com.google.android.gms")
+    assert dexopt.seed_microg_profiles(paths) == [profile]
+    dexopt.compile_app(paths, box.env, str(gms), dexopt.PROFILE, idle=True)
+    assert dexopt.app_filter(paths, str(gms)) == dexopt.PROFILE
+    learned = _prof_size(40 * KIB, b"gms-learned")
+    profile.write_bytes(learned)
+    assert dexopt.profile_learning_due(paths, str(gms))
+    capsys.readouterr()
+    n = len(box.art())
+    assert main([PKG], env=box.env) == 0
+    calls = [c for c in box.art()[n:] if c["prog"] == "dex2oat" and _dex(c).endswith("com.google.android.gms.apk")]
+    assert len(calls) == 1
+    assert "--compiler-filter=speed-profile" in calls[0]["args"]
+    assert calls[0]["sched_idle"] and calls[0]["profile_sha256"] == hashlib.sha256(learned).hexdigest()
+    assert next(a for a in calls[0]["args"] if a.startswith("-j")) in ("-j1", "-j2")
+    assert "Preparing apps for this computer" in capsys.readouterr().err
+    assert not dexopt.profile_learning_due(paths, str(gms))
+
+
+def test_after_exit_microg_compile_failure_is_ignored(box, monkeypatch):
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    baseline = _prof_size(20 * KIB, b"gms-baseline")
+    paths, gms = _install_microg_gms(box, baseline)
+    apk = make_apk(box.tmp / "gmsapp.apk", manifest=axml_manifest(meta_data=["com.google.android.gms.version"]))
+    assert main(["--install", str(apk)], env=box.env) == 0
+    profile = dexopt.microg_profile_path(paths, "com.google.android.gms")
+    assert dexopt.seed_microg_profiles(paths) == [profile]
+    dexopt.compile_app(paths, box.env, str(gms), dexopt.PROFILE, idle=True)
+    profile.write_bytes(_prof_size(40 * KIB, b"gms-learned"))
+    assert dexopt.profile_learning_due(paths, str(gms))
+    assert main([PKG], env={**box.env, "FAKE_ART_FAIL": "dex2oat"}) == 0
+    assert dexopt.profile_learning_due(paths, str(gms))      # code stays as it was; tried again later

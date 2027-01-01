@@ -782,6 +782,7 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
     ended: dict = {}
     splash: _Splash | None = None
     profile: Path | None = None
+    microg_profiles: list[Path] = []
     try:
         # Hold the urgent mark for the whole app run, not only its preparation: while an Android app is open
         # on the low-RAM tablet no background dex2oat competes with it (running idle compiles are SIGSTOPped
@@ -792,8 +793,14 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
                 profile = dexopt.launch_profile(paths, str(apk_path))
             except (StarterError, OSError):
                 profile = None
+            if uses_gms:
+                try:                                # seed/validate microG profiles loaded into the app's process
+                    microg_profiles = dexopt.seed_microg_profiles(paths)
+                except (StarterError, OSError):
+                    microg_profiles = []
             cmd = build_command(paths, apk_path, size=size, sdk=sdk_for(info, args.sdk if args.sdk is not None else mine.sdk), atl_args=atl_args,
-                                app_id=app_id, splits=parts, profile=profile)
+                                app_id=app_id, splits=parts, profile=profile,
+                                profile_args=bool(microg_profiles))
             child_env = build_env(paths, info.package, env, profile=profile)
             if paths.meta(info.package).is_file():  # «last started» in the window
                 with contextlib.suppress(OSError):
@@ -824,18 +831,31 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
             except StarterError as e:               # the folder stays
                 _stderr(str(e))
             diag.prune(paths, info.package)
-        elif profile is not None:                   # idle background dexopt with what ProfileSaver learned
+        elif profile is not None or microg_profiles:  # idle background dexopt with what ProfileSaver learned
             _learn_profile(paths, env, str(apk_path))
 
 
 def _learn_profile(paths: Paths, env: Mapping[str, str], location: str) -> None:
     """Fold a newly learned runtime profile into the app's speed-profile code after the app ended (idle
-    priority, pauses whenever an app starts, at most every LEARN_PROFILE_MIN_INTERVAL_S after the first)."""
+    priority, pauses whenever an app starts, at most every LEARN_PROFILE_MIN_INTERVAL_S after the first).
+    microG service packages loaded into the app's process are compiled the same way when their runtime profile
+    (ATL_PROFILE_DIR) is due; each failure is ignored and leaves that package's code as it was."""
     try:
-        if not dexopt.profile_learning_due(paths, location):
+        due = []
+        if dexopt.profile_learning_due(paths, location):
+            due.append(location)
+        for package in dexopt.MICROG_PROFILE_PACKAGES:
+            service = str(paths.apk(package))
+            if service != location and Path(service).is_file() and dexopt.profile_learning_due(paths, service):
+                due.append(service)
+        if not due:
             return
         _stderr(_("Preparing apps for this computer…"))
-        dexopt.compile_app(paths, env, location, dexopt.PROFILE, idle=True)
+        for loc in due:
+            try:
+                dexopt.compile_app(paths, env, loc, dexopt.PROFILE, idle=True)
+            except (StarterError, OSError):
+                pass
     except (StarterError, OSError):
         pass
 

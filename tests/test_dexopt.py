@@ -960,3 +960,89 @@ def test_profile_fast_paths_do_not_open_the_apk_zip(art, tmp_path, monkeypatch):
     monkeypatch.setattr(dexopt, "has_baseline_profile", real_baseline)
     dexopt.compile_app(art.paths, art.env, loc, "speed-profile", idle=True)
     assert not dexopt.profile_learning_due(art.paths, loc)
+
+
+def test_microg_profiles_seed_keeps_learned_and_reseeds_on_apk_update(art, tmp_path):
+    apps = art.paths.apps_dir()
+    apps.mkdir(parents=True)
+    gms = apps / "com.google.android.gms.apk"
+    baseline = _prof_size(20 * KIB, b"gms-baseline")
+    make_apk(gms, manifest=axml_manifest(package="com.google.android.gms"),
+             files={"assets/dexopt/baseline.prof": baseline})
+    # Companion without an embedded profile: nothing to seed for it
+    make_apk(apps / "com.android.vending.apk", manifest=axml_manifest(package="com.android.vending"))
+    profile = dexopt.microg_profile_path(art.paths, "com.google.android.gms")
+    assert profile == dexopt.profiles_dir(art.paths) / "com.google.android.gms.prof"
+    assert dexopt.runtime_profile_path(art.paths, str(gms)) == profile
+    assert not dexopt.microg_profiles_configured(art.paths)
+    assert dexopt.seed_microg_profiles(art.paths) == [profile]
+    assert profile.read_bytes() == baseline and dexopt.microg_profiles_configured(art.paths)
+    assert not dexopt.microg_profile_path(art.paths, "com.android.vending").exists()
+    # a profile ProfileSaver already learned into is kept across starts
+    learned = _prof_size(40 * KIB, b"learned-in-whatsapp")
+    profile.write_bytes(learned)
+    assert dexopt.seed_microg_profiles(art.paths) == [profile]
+    assert profile.read_bytes() == learned
+    # corrupt/truncated profile is reseeded from the baseline
+    profile.write_bytes(learned[:30])
+    assert dexopt.seed_microg_profiles(art.paths) == [profile]
+    assert profile.read_bytes() == baseline
+    # a valid good compiled copy is preferred over the baseline when the runtime file is corrupt
+    good = dexopt.compiled_profile_path(art.paths, str(gms))
+    good.write_bytes(learned)
+    profile.write_bytes(b"garbage")
+    assert dexopt.seed_microg_profiles(art.paths) == [profile]
+    assert profile.read_bytes() == learned
+    # a changed service APK drops its old profile/good copy and seeds the new baseline
+    old = gms.stat()
+    baseline2 = _prof_size(20 * KIB, b"gms-baseline-v2")
+    updated = make_apk(tmp_path / "gms2.apk", manifest=axml_manifest(package="com.google.android.gms"),
+                       files={"assets/dexopt/baseline.prof": baseline2})
+    gms.write_bytes(updated.read_bytes())
+    os.utime(gms, ns=(old.st_atime_ns, old.st_mtime_ns + 10**9))
+    assert dexopt.seed_microg_profiles(art.paths) == [profile]
+    assert profile.read_bytes() == baseline2 and not good.exists()
+
+
+def test_microg_profiles_absent_without_service_or_baseline(art):
+    assert dexopt.seed_microg_profiles(art.paths) == []
+    assert not dexopt.microg_profiles_configured(art.paths)
+    apps = art.paths.apps_dir()
+    apps.mkdir(parents=True)
+    make_apk(apps / "com.google.android.gms.apk", manifest=axml_manifest(package="com.google.android.gms"))
+    assert dexopt.seed_microg_profiles(art.paths) == []
+    assert not dexopt.microg_profiles_configured(art.paths)
+
+
+def test_microg_profile_learning_uses_package_profile_and_stale_gating(art, tmp_path, monkeypatch):
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    apps = art.paths.apps_dir()
+    apps.mkdir(parents=True)
+    gms = apps / "com.google.android.gms.apk"
+    baseline = _prof_size(20 * KIB, b"gms-baseline")
+    make_apk(gms, manifest=axml_manifest(package="com.google.android.gms"),
+             files={"assets/dexopt/baseline.prof": baseline})
+    (apps / "com.google.android.gms.json").write_text(json.dumps({"package": "com.google.android.gms"}))
+    loc = str(gms)
+    profile = dexopt.microg_profile_path(art.paths, "com.google.android.gms")
+    assert dexopt.seed_microg_profiles(art.paths) == [profile]
+    dexopt.compile_app(art.paths, art.env, loc, dexopt.PROFILE, idle=True)
+    assert dexopt.app_filter(art.paths, loc) == dexopt.PROFILE
+    assert not dexopt.profile_stale(art.paths, loc) and not dexopt.profile_learning_due(art.paths, loc)
+    assert dexopt.stale_installed(art.paths) == []
+    # small first-session growth: stale content, but neither stale_installed nor learning_due compiles it
+    profile.write_bytes(_prof_size(20 * KIB + 8 * KIB, b"tiny"))
+    assert dexopt.profile_stale(art.paths, loc) and not dexopt.profile_learning_due(art.paths, loc)
+    assert dexopt.stale_installed(art.paths) == []
+    # meaningful growth makes it due; the management window sees it too
+    learned = _prof_size(20 * KIB + 20 * KIB, b"learned")
+    profile.write_bytes(learned)
+    assert dexopt.profile_stale(art.paths, loc) and dexopt.profile_learning_due(art.paths, loc)
+    assert dexopt.stale_installed(art.paths) == [loc]
+    dexopt.compile_app(art.paths, art.env, loc, dexopt.PROFILE, idle=True)
+    call = art.calls()[-1]
+    assert call["sched_idle"] and call["profile_sha256"] == hashlib.sha256(learned).hexdigest()
+    assert dexopt.compiled_profile_path(art.paths, loc).read_bytes() == learned
+    assert not dexopt.profile_stale(art.paths, loc) and not dexopt.profile_learning_due(art.paths, loc)
+    assert dexopt.stale_installed(art.paths) == []

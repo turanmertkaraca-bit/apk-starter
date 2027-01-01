@@ -72,6 +72,10 @@ LEARN_PROFILE_MAX_INTERVAL_S = 48 * 3600
 # the runtime file is atomically reset to the APK's embedded baseline so learning starts fresh; the compiled
 # profile is kept as the good-copy fallback. Configurable for tests and future tuning.
 PROFILE_RAW_CAP_BYTES = 1_000_000
+# microG Play Services packages loaded into another app's process: ATL registers their runtime profiles from
+# ATL_PROFILE_DIR, one file per package (<package>.prof); GmsCore and Companion ship a baseline profile.
+MICROG_PROFILE_PACKAGES = ("com.google.android.gms", "com.android.vending")
+MICROG_PROFILE_ID_SUFFIX = ".apk-id"
 STALE_TMP_S = 3600
 PAUSE_POLL_S = 0.2      # how often a running compile looks whether an app is being started
 # On the 1.9 GB tablet a FULL compile of a large APK (WhatsApp 177 MB: 6+ min, ~800 MB RSS and >1 GB swap on four
@@ -357,10 +361,39 @@ def _failure(proc) -> str:
     return lines[-1].strip() if lines else f"exit {proc.returncode}"
 
 
+def profiles_dir(paths: Paths) -> Path:
+    """Directory of ART runtime profiles: primary app profiles keyed by APK location and microG packages by
+    package name (<package>.prof, read by ATL from ATL_PROFILE_DIR)."""
+    return paths.cache_home / "apk-starter" / "profiles"
+
+
+def _microg_package_for_location(paths: Paths, location: str) -> str | None:
+    path = Path(location)
+    if path.parent != paths.apps_dir():
+        return None
+    for package in MICROG_PROFILE_PACKAGES:
+        if path.name == f"{package}.apk":
+            return package
+    return None
+
+
+def microg_profile_path(paths: Paths, package: str) -> Path:
+    return profiles_dir(paths) / f"{package}.prof"
+
+
+def _microg_profile_id_path(paths: Paths, package: str) -> Path:
+    profile = microg_profile_path(paths, package)
+    return profile.with_name(profile.name + MICROG_PROFILE_ID_SUFFIX)
+
+
 def runtime_profile_path(paths: Paths, location: str) -> Path:
-    """The profile recorded by ART's ProfileSaver for this APK (same cache-file key as its odex), if collected."""
-    return (paths.cache_home / "apk-starter" / "profiles" /
-            (cache_file(paths, location).name + ".prof"))
+    """The profile recorded by ART's ProfileSaver for this APK: microG packages loaded into an app's process
+    use the shared per-package file ATL registers from ATL_PROFILE_DIR, all others the cache-file key of their
+    odex."""
+    package = _microg_package_for_location(paths, location)
+    if package is not None:
+        return microg_profile_path(paths, package)
+    return profiles_dir(paths) / (cache_file(paths, location).name + ".prof")
 
 
 def compiled_profile_path(paths: Paths, location: str) -> Path:
@@ -469,6 +502,20 @@ def _replace_bytes(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
+def _microg_profile_identity_matches(paths: Paths, location: str) -> bool:
+    """Whether the microG profile of this location was already seeded/validated for the current APK (see
+    seed_microg_profiles()); keeps _drop_stale_profile() from deleting a profile reseeded before the compile
+    state of the updated APK was refreshed."""
+    package = _microg_package_for_location(paths, location)
+    if package is None:
+        return False
+    try:
+        marker = json.loads(_microg_profile_id_path(paths, package).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+    return isinstance(marker, dict) and marker.get("apk") == _apk_id(location)
+
+
 def _drop_stale_profile(paths: Paths, location: str) -> None:
     """An APK update makes a profile recorded for the previous version invalid (its dex checksums do not
     match): remove it (and its good copy) so the new version starts from its embedded baseline again."""
@@ -477,6 +524,8 @@ def _drop_stale_profile(paths: Paths, location: str) -> None:
     except (OSError, ValueError, TypeError):
         return
     if state.get("apk") != _apk_id(location):
+        if _microg_profile_identity_matches(paths, location):
+            return
         for path in (runtime_profile_path(paths, location), compiled_profile_path(paths, location)):
             with contextlib.suppress(OSError):
                 path.unlink()
@@ -512,6 +561,104 @@ def launch_profile(paths: Paths, location: str) -> Path | None:
     except OSError:
         return None
     return path if _profile_summary(path) is not None else None
+
+
+def _microg_profile_identity(paths: Paths, location: str, package: str) -> tuple[bool, dict | None]:
+    """Whether the existing microG profile belongs to the current service APK, plus its identity marker.
+    Without a marker the last compile state tells the APK identity; with neither, an existing valid profile is
+    kept (a starter that never wrote a marker must not lose learned data)."""
+    current = _apk_id(location)
+    try:
+        marker = json.loads(_microg_profile_id_path(paths, package).read_text(encoding="utf-8"))
+        marker_seen = True
+    except FileNotFoundError:
+        marker = None
+        marker_seen = False
+    except (OSError, ValueError, TypeError):
+        marker = None
+        marker_seen = True              # corrupt marker: treat as an old identity
+    if marker_seen:
+        ok = isinstance(marker, dict) and marker.get("apk") == current
+        return ok, marker if isinstance(marker, dict) else None
+    try:
+        state = json.loads(_state_file(paths, location).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        state = None
+    if isinstance(state, dict) and state.get("apk") != current:
+        return False, None
+    return True, None
+
+
+def _seed_microg_profile(paths: Paths, package: str, location: str) -> Path | None:
+    profile = microg_profile_path(paths, package)
+    marker = _microg_profile_id_path(paths, package)
+    current = _apk_id(location)
+    if current is None:
+        return None
+    identity_ok, marker_state = _microg_profile_identity(paths, location, package)
+    if not identity_ok:
+        for stale in (profile, compiled_profile_path(paths, location), marker):
+            with contextlib.suppress(OSError):
+                stale.unlink()
+    if _profile_summary(profile) is None:
+        good = compiled_profile_path(paths, location)
+        try:
+            good_bytes = good.read_bytes()
+        except OSError:
+            good_bytes = None
+        if good_bytes is not None and _summarize_profile_bytes(good_bytes) is not None:
+            data = good_bytes
+        else:
+            data = _baseline_bytes(location)
+        if data is None:
+            with contextlib.suppress(OSError):
+                profile.unlink()
+            return None
+        try:
+            _replace_bytes(profile, data)
+        except OSError:
+            return None
+        if _profile_summary(profile) is None:      # e.g. an unreadable/unknown baseline format
+            with contextlib.suppress(OSError):
+                profile.unlink()
+            return None
+    if marker_state != {"apk": current}:
+        with contextlib.suppress(OSError):
+            _replace_bytes(marker, json.dumps({"apk": current}).encode("utf-8"))
+    return profile
+
+
+def seed_microg_profiles(paths: Paths) -> list[Path]:
+    """Seed/validate the runtime profiles ATL registers for microG service packages loaded into an app
+    (ATL_PROFILE_DIR): each installed Play Services APK with an embedded baseline profile gets
+    <profiles_dir>/<package>.prof seeded from it (atomic) once, keeps what ProfileSaver learned across starts,
+    and is dropped/reseeded when the service APK changed. A corrupt/truncated profile is restored to the last
+    good compiled copy or the baseline. Returns the active profile files; failures leave that package without a
+    profile and never fail the launch."""
+    active: list[Path] = []
+    for package in MICROG_PROFILE_PACKAGES:
+        location = paths.apk(package)
+        if not location.is_file():
+            continue
+        try:
+            path = _seed_microg_profile(paths, package, str(location))
+        except (OSError, StarterError, ValueError, TypeError):
+            path = None
+        if path is not None:
+            active.append(path)
+    return active
+
+
+def microg_profiles_configured(paths: Paths) -> bool:
+    """Whether any microG service package has a non-empty runtime profile for ATL_PROFILE_DIR."""
+    for package in MICROG_PROFILE_PACKAGES:
+        path = microg_profile_path(paths, package)
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _embedded_profile(location: str, dest: Path) -> Path | None:
