@@ -343,6 +343,148 @@ def test_native_libraries_are_extracted_where_atl_looks(art, tmp_path):
     assert (lib / "libfoo.so").read_bytes() == b"kept"
 
 
+def _natives_lib(art, pkg=PKG):
+    return art.paths.data(pkg) / f"{pkg}.apk_" / "lib"
+
+
+def test_natives_marker_written_after_extract_for_base_and_splits(art, tmp_path):
+    from apk_starter import splits
+    base = make_apk(tmp_path / "base.apk", manifest=axml_manifest(),
+                    files={"lib/x86_64/libbase.so": b"base", "assets/a": b"a"})
+    split = make_apk(tmp_path / "split.apk", manifest=axml_manifest(split="config.x86_64"),
+                     files={"lib/x86_64/libsplit.so": b"split!"})
+    dexopt.extract_natives(art.paths, PKG, base, [split])
+    marker_path = dexopt._natives_marker(art.paths, PKG)
+    assert marker_path == art.paths.data(PKG) / "apk-starter-natives.json"
+    assert not list(marker_path.parent.glob("*.tmp"))
+    marker = json.loads(marker_path.read_text())
+    assert marker["version"] == dexopt.NATIVES_MARKER_VERSION and marker["package"] == PKG
+    assert marker["abi"] == "x86_64"
+    assert marker["supported_abis"] == list(splits.supported_abis())
+    assert [p["path"] for p in marker["parts"]] == [str(base), str(split)]
+    for saved, path in zip(marker["parts"], (base, split)):
+        st = os.stat(path)
+        assert saved["size"] == st.st_size and saved["mtime_ns"] == st.st_mtime_ns
+        assert saved["abi"] == "x86_64"
+    lib = _natives_lib(art)
+    assert sorted(t["path"] for t in marker["targets"]) == ["libbase.so", "libsplit.so"]
+    sizes = {t["path"]: t["size"] for t in marker["targets"]}
+    assert sizes == {"libbase.so": 4, "libsplit.so": 6}
+    for target in marker["targets"]:
+        st = (lib / target["path"]).stat()
+        assert target["mtime_ns"] == st.st_mtime_ns
+    assert dexopt.natives_ready(art.paths, PKG, base, [split])
+    assert dexopt.skip_natives_extraction(art.paths, PKG, base, [split])
+
+
+def test_valid_natives_marker_makes_ensure_natives_a_noop(art, tmp_path, monkeypatch):
+    apk = make_apk(tmp_path / "demo.apk", manifest=axml_manifest(),
+                   files={"lib/x86_64/libfoo.so": b"foo"})
+    dexopt.extract_natives(art.paths, PKG, apk)
+    monkeypatch.setattr(dexopt, "extract_natives",
+                        lambda *_a, **_k: pytest.fail("extracted although the marker is current"))
+    dexopt.ensure_natives(art.paths, PKG, apk)
+    assert dexopt.natives_ready(art.paths, PKG, apk)
+
+
+def test_missing_or_corrupt_natives_marker_is_invalid_and_repaired(art, tmp_path):
+    apk = make_apk(tmp_path / "demo.apk", manifest=axml_manifest(),
+                   files={"lib/x86_64/libfoo.so": b"foo"})
+    dexopt.extract_natives(art.paths, PKG, apk)
+    marker_path = dexopt._natives_marker(art.paths, PKG)
+    assert dexopt.skip_natives_extraction(art.paths, PKG, apk)
+    for damage in ("missing", "corrupt", "malformed"):
+        if damage == "missing":
+            marker_path.unlink()
+        elif damage == "corrupt":
+            marker_path.write_text("{kaputt")
+        else:
+            marker_path.write_text(json.dumps({
+                "version": dexopt.NATIVES_MARKER_VERSION, "package": PKG, "abi": "x86_64",
+                "supported_abis": [], "parts": "not-a-list", "targets": []}))
+        assert not dexopt.natives_ready(art.paths, PKG, apk)
+        assert not dexopt.skip_natives_extraction(art.paths, PKG, apk)
+        dexopt.ensure_natives(art.paths, PKG, apk)
+        assert dexopt.natives_ready(art.paths, PKG, apk)
+        assert dexopt.skip_natives_extraction(art.paths, PKG, apk)
+
+
+def test_natives_marker_invalidated_by_missing_target_apk_or_split_change(art, tmp_path):
+    base = make_apk(tmp_path / "base.apk", manifest=axml_manifest(),
+                    files={"lib/x86_64/libbase.so": b"base"})
+    split = make_apk(tmp_path / "split.apk", manifest=axml_manifest(split="config.x86_64"),
+                     files={"lib/x86_64/libsplit.so": b"split"})
+    lib = _natives_lib(art)
+    dexopt.extract_natives(art.paths, PKG, base, [split])
+    assert dexopt.skip_natives_extraction(art.paths, PKG, base, [split])
+
+    # a missing extracted target file invalidates the marker; ensure_natives restores it
+    (lib / "libbase.so").unlink()
+    assert not dexopt.natives_ready(art.paths, PKG, base, [split])
+    assert not dexopt.skip_natives_extraction(art.paths, PKG, base, [split])
+    dexopt.ensure_natives(art.paths, PKG, base, [split])
+    assert (lib / "libbase.so").read_bytes() == b"base"
+    assert dexopt.skip_natives_extraction(art.paths, PKG, base, [split])
+
+    # a changed target size also invalidates the marker
+    (lib / "libbase.so").write_bytes(b"changed-size")
+    assert not dexopt.natives_ready(art.paths, PKG, base, [split])
+    dexopt.extract_natives(art.paths, PKG, base, [split])
+
+    # base APK changed (new size and mtime)
+    old = os.stat(base)
+    updated = make_apk(tmp_path / "updated.apk", manifest=axml_manifest(),
+                       files={"lib/x86_64/libbase.so": b"updated"})
+    base.write_bytes(updated.read_bytes())
+    os.utime(base, ns=(old.st_atime_ns, old.st_mtime_ns + 10**9))
+    assert not dexopt.natives_ready(art.paths, PKG, base, [split])
+    assert not dexopt.skip_natives_extraction(art.paths, PKG, base, [split])
+
+    # split APK changed
+    dexopt.extract_natives(art.paths, PKG, base, [split])
+    old_split = os.stat(split)
+    updated_split = make_apk(tmp_path / "updated-split.apk", manifest=axml_manifest(split="config.x86_64"),
+                             files={"lib/x86_64/libsplit.so": b"different"})
+    split.write_bytes(updated_split.read_bytes())
+    os.utime(split, ns=(old_split.st_atime_ns, old_split.st_mtime_ns + 10**9))
+    assert not dexopt.natives_ready(art.paths, PKG, base, [split])
+    assert not dexopt.skip_natives_extraction(art.paths, PKG, base, [split])
+
+    # a split the marker does not cover (or one that is gone) invalidates it too
+    dexopt.extract_natives(art.paths, PKG, base, [split])
+    other = make_apk(tmp_path / "other.apk", manifest=axml_manifest(split="config.mdpi"))
+    assert not dexopt.skip_natives_extraction(art.paths, PKG, base, [split, other])
+    assert not dexopt.skip_natives_extraction(art.paths, PKG, base, [])
+    split.unlink()
+    assert not dexopt.natives_ready(art.paths, PKG, base, [split])
+    dexopt.ensure_natives(art.paths, PKG, base, [])
+    assert dexopt.skip_natives_extraction(art.paths, PKG, base, [])
+
+
+def test_failed_native_extraction_writes_no_marker(art, tmp_path):
+    base = make_apk(tmp_path / "base.apk", manifest=axml_manifest(),
+                    files={"lib/x86_64/libbase.so": b"base"})
+    bad_split = tmp_path / "bad.apk"
+    bad_split.write_bytes(b"not a zip")
+    with pytest.raises(DexoptError):
+        dexopt.extract_natives(art.paths, PKG, base, [bad_split])
+    assert not dexopt._natives_marker(art.paths, PKG).exists()
+    assert not dexopt.skip_natives_extraction(art.paths, PKG, base, [bad_split])
+    # a missing split fails before any marker is written as well
+    with pytest.raises(OSError):
+        dexopt.extract_natives(art.paths, PKG, base, [tmp_path / "missing.apk"])
+    assert not dexopt._natives_marker(art.paths, PKG).exists()
+
+
+def test_no_native_libs_marker_is_valid_but_does_not_allow_skipping(art, tmp_path):
+    apk = make_apk(tmp_path / "small.apk", manifest=axml_manifest(), files={"assets/a": b"a"})
+    dexopt.extract_natives(art.paths, PKG, apk)
+    marker = json.loads(dexopt._natives_marker(art.paths, PKG).read_text())
+    assert marker["abi"] is None and marker["targets"] == []
+    assert dexopt.natives_ready(art.paths, PKG, apk)
+    assert not dexopt.skip_natives_extraction(art.paths, PKG, apk)
+
+
 def test_stale_installed_apps(art):
     apps = art.paths.apps_dir()
     apps.mkdir(parents=True)

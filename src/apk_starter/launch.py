@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from . import microg
+from . import dexopt, microg
 from .apkinfo import ApkInfo
 from .errors import UsageError
 from .i18n import _
@@ -114,6 +114,11 @@ def build_env(paths: Paths, pkg: str, base: Mapping[str, str], profile: Path | N
     env.pop("ATL_PROFILE_PATH", None)
     if profile is not None:                         # ATL registers it with VMRuntime.registerAppInfo() for ProfileSaver
         env["ATL_PROFILE_PATH"] = str(profile)
+    # ATL otherwise opens and enumerates the APK (and every split) on each start to extract lib/<abi>/*; the
+    # marker proves the starter already extracted all of them for exactly these APK files and they are intact
+    env.pop("ATL_SKIP_NATIVES_EXTRACTION", None)
+    if dexopt.skip_natives_extraction(paths, pkg):
+        env["ATL_SKIP_NATIVES_EXTRACTION"] = "1"
     microg.link_into(paths, pkg)                    # microG: Play Services for every app
     env["ATL_UGLY_ENABLE_WEBVIEW"] = "1"
     # CasperOS sets GSK_RENDERER=ngl in /etc/environment; GTK 4.24 renamed that renderer to gl and warns on

@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from apk_starter import apksig, microg
+from apk_starter import apksig, dexopt, microg
 from apk_starter.cli import main
 from apk_starter.errors import StarterError
 from apk_starter.paths import Paths, apply_profile
@@ -69,6 +69,13 @@ def test_setup_downloads_checks_and_installs_microg(box, tmp_path, monkeypatch, 
     assert microg.installed(Paths.from_env(box.env))
     served.clear()
     assert main(["--setup-microg"], env=box.env) == 0 and served == []     # nothing is missing: nothing is fetched
+
+
+def test_microg_setup_writes_natives_markers(box, tmp_path, monkeypatch):  # noqa: F811
+    repo(tmp_path, monkeypatch)
+    assert main(["--setup-microg"], env=box.env) == 0
+    paths = Paths.from_env(box.env)
+    assert all(dexopt.natives_ready(paths, pkg) for pkg in (GMS, GSF, VENDING))
 
 
 def test_wrong_checksum_or_signer_is_refused(tmp_path, monkeypatch):

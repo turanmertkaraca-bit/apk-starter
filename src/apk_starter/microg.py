@@ -158,13 +158,21 @@ def setup(paths: Paths, env: Mapping[str, str], lang: str | None, report: Callab
     from .cli import _compile_and_unpack
     for service in (GSF, VENDING):
         service_apk = paths.apk(service)
-        if service_apk.is_file() and dexopt.app_filter(paths, str(service_apk)) is None:
-            try:
+        if not service_apk.is_file():
+            continue
+        compiled = dexopt.app_filter(paths, str(service_apk)) is not None
+        natives = dexopt.natives_ready(paths, service, service_apk)
+        if compiled and natives:
+            continue
+        try:
+            if compiled:
+                dexopt.ensure_natives(paths, service, service_apk)
+            else:
                 dexopt.ensure_runtime(paths, env, report)
                 _compile_and_unpack(paths, env, service, service_apk, dexopt.QUICK)
-            except (StarterError, OSError) as e:
-                warn(_("{app} could not be prepared in advance: {reason}").format(
-                    app=service_apk.name, reason=e))
+        except (StarterError, OSError) as e:
+            warn(_("{app} could not be prepared in advance: {reason}").format(
+                app=service_apk.name, reason=e))
     return info or read_apk_info(paths.apk(GMS), lang)
 
 

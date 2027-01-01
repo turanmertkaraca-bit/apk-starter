@@ -4,8 +4,10 @@ import zipfile
 
 import pytest
 
-from apk_starter import install_request
+from apk_starter import dexopt, install_request
 from apk_starter.cli import main
+from apk_starter.launch import build_env
+from apk_starter.paths import Paths
 from apkgen import axml_manifest, make_apk
 from test_cli import PKG, box  # noqa: F401  (fixture)
 
@@ -40,6 +42,42 @@ def test_install_base_and_parts_then_start_with_them(box):
     assert rec["launch_command"].endswith("bin/apk-starter")
     assert main(["--remove", PKG], env=box.env) == 0
     assert not (apps / f"{PKG}.splits").exists()
+
+
+def test_split_install_marker_covers_base_and_all_splits(box):
+    assert main(["--install", *map(str, parts(box.tmp))], env=box.env) == 0
+    apps = box.data / "apps"
+    marker = json.loads((box.data / "data" / PKG / "apk-starter-natives.json").read_text())
+    expected = [str(apps / f"{PKG}.apk"), str(apps / f"{PKG}.splits" / "split_config.mdpi.apk"),
+                str(apps / f"{PKG}.splits" / "split_config.x86_64.apk")]
+    assert [p["path"] for p in marker["parts"]] == expected
+    assert [t["path"] for t in marker["targets"]] == ["libx.so"]
+    assert main([PKG], env=box.env) == 0
+    assert json.loads(box.record.read_text())["skip_natives"] == "1"
+
+
+def test_missing_split_invalidates_marker_and_bootstrap_reextracts_once(box, monkeypatch):
+    assert main(["--install", *map(str, parts(box.tmp))], env=box.env) == 0
+    apps = box.data / "apps"
+    marker = box.data / "data" / PKG / "apk-starter-natives.json"
+    splits_dir = apps / f"{PKG}.splits"
+    (splits_dir / "split_config.mdpi.apk").unlink()
+    paths = Paths.from_env(box.env)
+    assert "ATL_SKIP_NATIVES_EXTRACTION" not in build_env(paths, PKG, {})
+    calls = []
+    real = dexopt.extract_natives
+
+    def extract(paths, pkg, apk_path, *args, **kwargs):
+        calls.append(pkg)
+        return real(paths, pkg, apk_path, *args, **kwargs)
+    monkeypatch.setattr(dexopt, "extract_natives", extract)
+    assert main([PKG], env=box.env) == 0
+    assert calls == [PKG]
+    assert json.loads(box.record.read_text())["skip_natives"] == "1"
+    assert [p["path"] for p in json.loads(marker.read_text())["parts"]] == [
+        str(apps / f"{PKG}.apk"), str(splits_dir / "split_config.x86_64.apk")]
+    assert main([PKG], env=box.env) == 0
+    assert calls == [PKG] and json.loads(box.record.read_text())["skip_natives"] == "1"
 
 
 def test_start_renames_parts_an_older_starter_stored(box):

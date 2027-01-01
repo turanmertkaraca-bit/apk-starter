@@ -21,6 +21,7 @@ if rec:
                    "install_command": os.environ.get("ATL_INSTALL_COMMAND"),
                    "launch_command": os.environ.get("ATL_LAUNCH_COMMAND"),
                    "profile_path": os.environ.get("ATL_PROFILE_PATH"),
+                   "skip_natives": os.environ.get("ATL_SKIP_NATIVES_EXTRACTION"),
                    "ready_file": os.environ.get("ATL_READY_FILE")}, f)
 for a in sys.argv[1:]:
     if a.startswith("-agentpath:"):

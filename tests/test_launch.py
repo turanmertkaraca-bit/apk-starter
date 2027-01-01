@@ -1,13 +1,16 @@
+import os
 from pathlib import Path
 
 import pytest
 
+from apk_starter import dexopt
 from apk_starter.apkinfo import ApkInfo
 from apk_starter.errors import UsageError
 from apk_starter.settings import Settings, save_settings
 from apk_starter.launch import (build_command, build_env, parse_size, prepare_apk, remember_size,
                                 remembered_size, sdk_for)
 from apk_starter.paths import Paths
+from apkgen import axml_manifest, make_apk
 
 P = Paths(Path("/nonexistent"), Path("/nonexistent"), Path("/app"))
 
@@ -102,6 +105,84 @@ def test_mouse_as_touch_of_the_app_reaches_atl(tmp_path):
     save_settings(p.settings(), Settings().with_app("org.a", mouse_as_touch=True))
     assert build_env(p, "org.a", {})["ATL_MOUSE_AS_TOUCH"] == "1"
     assert "ATL_MOUSE_AS_TOUCH" not in build_env(p, "org.b", {"ATL_MOUSE_AS_TOUCH": "1"})
+
+
+PKG = "org.example.demo"
+
+
+def _installed_native_app(tmp_path, *, base_files=None, splits=()):
+    p = Paths(tmp_path / "d", tmp_path / "c", Path("/app"))
+    p.apps_dir().mkdir(parents=True, exist_ok=True)
+    base = make_apk(p.apk(PKG), manifest=axml_manifest(),
+                    files={"lib/x86_64/liba.so": b"aaa"} if base_files is None else base_files)
+    split_paths = []
+    if splits:
+        p.splits_dir(PKG).mkdir(parents=True, exist_ok=True)
+        for name, files in splits:
+            split_paths.append(make_apk(p.split_apk(PKG, name),
+                                        manifest=axml_manifest(split=name), files=files))
+    return p, base, split_paths
+
+
+def test_valid_natives_marker_sets_skip_env(tmp_path):
+    p, base, splits = _installed_native_app(
+        tmp_path, splits=[("config.x86_64", {"lib/x86_64/libb.so": b"bb"})])
+    assert "ATL_SKIP_NATIVES_EXTRACTION" not in build_env(p, PKG, {})
+    dexopt.extract_natives(p, PKG, base, splits)
+    env = build_env(p, PKG, {"ATL_SKIP_NATIVES_EXTRACTION": "0"})
+    assert env["ATL_SKIP_NATIVES_EXTRACTION"] == "1"
+
+
+@pytest.mark.parametrize("damage", ["missing", "corrupt", "apk", "missing_lib", "missing_split", "changed_split"])
+def test_stale_or_missing_natives_marker_does_not_set_skip_env(tmp_path, damage):
+    p, base, splits = _installed_native_app(
+        tmp_path, splits=[("config.x86_64", {"lib/x86_64/libb.so": b"bb"})])
+    marker = dexopt._natives_marker(p, PKG)
+    dexopt.extract_natives(p, PKG, base, splits)
+    assert build_env(p, PKG, {})["ATL_SKIP_NATIVES_EXTRACTION"] == "1"
+    lib = p.data(PKG) / f"{PKG}.apk_" / "lib"
+    if damage == "missing":
+        marker.unlink()
+    elif damage == "corrupt":
+        marker.write_text("{kaputt")
+    elif damage == "apk":
+        old = base.stat()
+        updated = make_apk(tmp_path / "updated.apk", manifest=axml_manifest(),
+                           files={"lib/x86_64/liba.so": b"changed"})
+        base.write_bytes(updated.read_bytes())
+        os.utime(base, ns=(old.st_atime_ns, old.st_mtime_ns + 10**9))
+    elif damage == "missing_lib":
+        (lib / "liba.so").unlink()
+    elif damage == "missing_split":
+        splits[0].unlink()
+    elif damage == "changed_split":
+        old = splits[0].stat()
+        updated = make_apk(tmp_path / "updated-split.apk",
+                           manifest=axml_manifest(split="config.x86_64"),
+                           files={"lib/x86_64/libb.so": b"new"})
+        splits[0].write_bytes(updated.read_bytes())
+        os.utime(splits[0], ns=(old.st_atime_ns, old.st_mtime_ns + 10**9))
+    env = build_env(p, PKG, {"ATL_SKIP_NATIVES_EXTRACTION": "1"})
+    assert "ATL_SKIP_NATIVES_EXTRACTION" not in env
+    dexopt.ensure_natives(p, PKG, base, [] if damage == "missing_split" else splits)
+    assert build_env(p, PKG, {})["ATL_SKIP_NATIVES_EXTRACTION"] == "1"
+
+
+def test_new_split_invalidates_base_only_natives_marker(tmp_path):
+    p, base, _splits = _installed_native_app(tmp_path)
+    dexopt.extract_natives(p, PKG, base, [])
+    assert build_env(p, PKG, {})["ATL_SKIP_NATIVES_EXTRACTION"] == "1"
+    p.splits_dir(PKG).mkdir(parents=True, exist_ok=True)
+    make_apk(p.split_apk(PKG, "config.x86_64"), manifest=axml_manifest(split="config.x86_64"),
+             files={"lib/x86_64/libb.so": b"bb"})
+    assert "ATL_SKIP_NATIVES_EXTRACTION" not in build_env(p, PKG, {})
+
+
+def test_no_native_libs_does_not_set_skip_env(tmp_path):
+    p, base, _splits = _installed_native_app(tmp_path, base_files={"assets/a": b"a"})
+    dexopt.extract_natives(p, PKG, base, [])
+    assert dexopt.natives_ready(p, PKG, base)
+    assert "ATL_SKIP_NATIVES_EXTRACTION" not in build_env(p, PKG, {})
 
 
 def test_command_and_env_with_profile(tmp_path):

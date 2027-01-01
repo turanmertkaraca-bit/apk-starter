@@ -585,6 +585,78 @@ def test_direct_start_unpacks_native_libraries_before_atl(box):
     assert json.loads(box.record.read_text())["check"]
 
 
+def test_install_and_start_writes_natives_marker_and_skips_atl_extraction(box):
+    apk = make_apk(box.tmp / "libs.apk", manifest=axml_manifest(), files={"lib/x86_64/libx.so": b"x"})
+    assert main(["--install", str(apk)], env=box.env) == 0
+    marker = box.data / "data" / PKG / "apk-starter-natives.json"
+    assert marker.is_file() and json.loads(marker.read_text())["package"] == PKG
+    assert main([PKG], env=box.env) == 0
+    assert json.loads(box.record.read_text())["skip_natives"] == "1"
+
+
+def test_app_without_native_libraries_does_not_set_skip_natives_env(box):
+    assert main(["--install", str(box.apk)], env=box.env) == 0
+    assert main([PKG], env=box.env) == 0
+    assert json.loads(box.record.read_text())["skip_natives"] is None
+    marker = box.data / "data" / PKG / "apk-starter-natives.json"
+    assert marker.is_file() and json.loads(marker.read_text())["abi"] is None
+
+
+def test_start_bootstraps_missing_natives_marker_once_for_existing_install(box, monkeypatch):
+    apk = make_apk(box.tmp / "libs.apk", manifest=axml_manifest(), files={"lib/x86_64/libx.so": b"x"})
+    assert main(["--install", str(apk)], env=box.env) == 0
+    marker = box.data / "data" / PKG / "apk-starter-natives.json"
+    marker.unlink()
+    lib = box.data / "data" / PKG / f"{PKG}.apk_" / "lib" / "libx.so"
+    mtime = lib.stat().st_mtime_ns
+    calls = []
+    real = dexopt.extract_natives
+
+    def extract(paths, pkg, apk_path, *args, **kwargs):
+        calls.append(pkg)
+        return real(paths, pkg, apk_path, *args, **kwargs)
+    monkeypatch.setattr(dexopt, "extract_natives", extract)
+    n = len(box.art())
+    assert main([PKG], env=box.env) == 0
+    assert calls == [PKG] and marker.is_file() and lib.stat().st_mtime_ns == mtime
+    assert json.loads(box.record.read_text())["skip_natives"] == "1"
+    assert len(box.art()) == n
+    assert main([PKG], env=box.env) == 0
+    assert calls == [PKG] and json.loads(box.record.read_text())["skip_natives"] == "1"
+
+
+def test_start_repairs_cleared_lib_dir_once_and_skips_atl_extraction(box, monkeypatch):
+    apk = make_apk(box.tmp / "libs.apk", manifest=axml_manifest(), files={"lib/x86_64/libx.so": b"x"})
+    assert main(["--install", str(apk)], env=box.env) == 0
+    lib = box.data / "data" / PKG / f"{PKG}.apk_" / "lib" / "libx.so"
+    lib.unlink()
+    paths = apk_starter.paths.Paths.from_env(box.env)
+    from apk_starter.launch import build_env
+    assert "ATL_SKIP_NATIVES_EXTRACTION" not in build_env(paths, PKG, {})
+    calls = []
+    real = dexopt.extract_natives
+
+    def extract(paths, pkg, apk_path, *args, **kwargs):
+        calls.append(pkg)
+        return real(paths, pkg, apk_path, *args, **kwargs)
+    monkeypatch.setattr(dexopt, "extract_natives", extract)
+    assert main([PKG], env=box.env) == 0
+    assert lib.read_bytes() == b"x" and calls == [PKG]
+    assert json.loads(box.record.read_text())["skip_natives"] == "1"
+    assert main([PKG], env=box.env) == 0
+    assert calls == [PKG] and json.loads(box.record.read_text())["skip_natives"] == "1"
+
+
+def test_start_with_failed_native_bootstrap_leaves_skip_env_unset(box, monkeypatch):
+    apk = make_apk(box.tmp / "libs.apk", manifest=axml_manifest(), files={"lib/x86_64/libx.so": b"x"})
+    assert main(["--install", str(apk)], env=box.env) == 0
+    (box.data / "data" / PKG / "apk-starter-natives.json").unlink()
+    monkeypatch.setattr(dexopt, "extract_natives",
+                        lambda *_a, **_k: (_ for _ in ()).throw(dexopt.DexoptError("disk full")))
+    assert main([PKG], env=box.env) == 0
+    assert json.loads(box.record.read_text())["skip_natives"] is None
+
+
 def test_normal_start_has_no_agent(box):
     assert main(["--install", str(box.apk)], env=box.env) == 0
     assert main([PKG], env=box.env) == 0

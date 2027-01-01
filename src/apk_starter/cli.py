@@ -256,13 +256,13 @@ def prepare_installed(paths: Paths, env: Mapping[str, str], info: ApkInfo, repor
 
 def _compile_and_unpack(paths: Paths, env: Mapping[str, str], pkg: str, apk: Path, flt: str,
                         is_urgent: bool = False) -> None:
-    """dex2oat and unpacking the native libraries side by side (F181); raises the first failure."""
+    """dex2oat and unpacking the native libraries side by side (F181); raises the first failure. The natives
+    marker covers the base APK and all its split APKs, and is written only after every part succeeded."""
     import threading
     failed: list[Exception] = []
     def natives() -> None:
         try:
-            for f in [apk] + (paths.installed_splits(pkg) if apk == paths.apk(pkg) else []):
-                dexopt.extract_natives(paths, pkg, f)        # the base, then the ABI part of a split APK
+            dexopt.ensure_natives(paths, pkg, apk)       # base + installed split APKs; no-op if marker valid
         except (StarterError, OSError) as e:
             failed.append(e)
     t = threading.Thread(target=natives)
@@ -864,12 +864,23 @@ def _microg_services(paths: Paths) -> list[tuple[str, Path]]:
     return out
 
 
+def _ensure_natives_quietly(paths: Paths, pkg: str, apk: Path) -> None:
+    """One extract_natives pass (skipping files newer than their APK) when the marker is missing or stale:
+    bootstraps installs made by an older starter (no marker yet) and repairs a cleared lib dir; cheap no-op once
+    the marker is valid."""
+    try:
+        dexopt.ensure_natives(paths, pkg, apk)
+    except (StarterError, OSError):
+        pass                    # ATL extracts on its own when the marker cannot be written
+
+
 def _prepare_start_urgent(paths: Paths, env: Mapping[str, str], pkg: str, apk: Path, location: str,
                           prepare_microg: bool = True) -> None:
     try:
         dexopt.ensure_runtime(paths, env, _stderr)
     except (StarterError, OSError) as e:
         _stderr(_("the Android runtime could not be prepared in advance: {reason}").format(reason=describe_error(e)))
+        _ensure_natives_quietly(paths, pkg, apk)
         return
     flt = dexopt.app_filter(paths, location)
     if flt is None:
@@ -877,13 +888,18 @@ def _prepare_start_urgent(paths: Paths, env: Mapping[str, str], pkg: str, apk: P
             _compile_and_unpack(paths, env, pkg, apk, dexopt.QUICK, is_urgent=True)
         except (StarterError, OSError):
             pass                # ART compiles it at the start and ATL unpacks, as before
+    else:
+        _ensure_natives_quietly(paths, pkg, apk)
     # ATL loads the installed microG packages into this app's process; if their odex is stale after an ATL
     # update, ART auto-compiles each of them with its default speed filter during startup. Verify them once,
     # before an app that actually uses Google Play services opens; games without GMS skip this entirely.
     if prepare_microg:
         for service, service_apk in _microg_services(paths):
             service_location = str(service_apk)
-            if service_location == location or dexopt.app_filter(paths, service_location) is not None:
+            if service_location == location:
+                continue
+            if dexopt.app_filter(paths, service_location) is not None:
+                _ensure_natives_quietly(paths, service, service_apk)
                 continue
             try:
                 _compile_and_unpack(paths, env, service, service_apk, dexopt.QUICK, is_urgent=True)

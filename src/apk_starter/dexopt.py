@@ -23,9 +23,10 @@ import os
 import platform
 import shutil
 import signal
+import stat
 import time
 import zipfile
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 
 from .errors import StarterError
@@ -639,36 +640,166 @@ def _compile_app_now(paths: Paths, env: Mapping[str, str], location: str, flt: s
             _write(_state_file(paths, location), json.dumps(state))
 
 
-def extract_natives(paths: Paths, pkg: str, apk: Path) -> None:
+NATIVES_MARKER_VERSION = 1
+NATIVES_MARKER = "apk-starter-natives.json"
+
+
+def _natives_marker(paths: Paths, pkg: str) -> Path:
+    return paths.data(pkg) / NATIVES_MARKER
+
+
+def _native_parts(paths: Paths, pkg: str, apk: Path | None = None,
+                  splits: Sequence[Path] | None = None) -> list[Path]:
+    """The app's APK and its installed split APKs (unless the caller names the parts explicitly)."""
+    base = Path(apk) if apk is not None else paths.apk(pkg)
+    if splits is None:
+        splits = paths.installed_splits(pkg) if base == paths.apk(pkg) else ()
+    return [base, *map(Path, splits)]
+
+
+def _target_stamp(path: Path, rel: str) -> dict:
+    st = path.stat()
+    return {"path": rel, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def extract_natives(paths: Paths, pkg: str, apk: Path, splits: Sequence[Path] | None = None) -> None:
     """ATL's extractFromAPK("lib/<abi>/", "lib/") for the ABI ATL picks (splits.primary_abi): same target, and a
-    file newer than the APK is kept."""
-    import zipfile
-    from . import splits
+    file newer than the APK is kept. Extracts the base APK and its `splits` (default: the installed split APKs)
+    into <data>/<pkg>.apk_/lib/ and, only after every part succeeded, atomically writes the marker that
+    skip_natives_extraction() validates on later launches."""
+    from . import splits as splits_module
+    parts = _native_parts(paths, pkg, apk, splits)
     lib = paths.data(pkg) / f"{pkg}.apk_" / "lib"
-    apk_mtime = os.stat(apk).st_mtime_ns
+    part_stats = [(part, os.stat(part)) for part in parts]
+    targets: dict[str, dict] = {}
+    all_native: set[str] = set()
+    part_info: list[dict] = []
+    for part, st in part_stats:
+        try:
+            with zipfile.ZipFile(part) as z:
+                native = {n.split("/")[1] for n in z.namelist()
+                          if n.startswith("lib/") and n.endswith(".so") and n.count("/") == 2}
+                all_native |= native
+                abi = splits_module.primary_abi(native)
+                if abi is not None:
+                    prefix = f"lib/{abi}/"
+                    for entry in z.infolist():
+                        rel = PurePosixPath(entry.filename[len(prefix):])
+                        if (not entry.filename.startswith(prefix) or entry.is_dir() or not rel.parts
+                                or rel.is_absolute() or ".." in rel.parts):
+                            continue
+                        dest = lib.joinpath(*rel.parts)
+                        keep = False
+                        with contextlib.suppress(OSError):
+                            if dest.stat().st_mtime_ns >= st.st_mtime_ns:
+                                keep = True
+                        if not keep:
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
+                            with z.open(entry) as src, open(tmp, "wb") as dst:
+                                shutil.copyfileobj(src, dst, 1 << 20)
+                            os.replace(tmp, dest)
+                        targets[rel.as_posix()] = _target_stamp(dest, rel.as_posix())
+        except (zipfile.BadZipFile, zipfile.LargeZipFile, RuntimeError, EOFError, ValueError) as e:
+            raise DexoptError(str(e)) from None
+        part_info.append({"path": str(part), "size": st.st_size, "mtime_ns": st.st_mtime_ns, "abi": abi})
+    marker = {
+        "version": NATIVES_MARKER_VERSION,
+        "package": pkg,
+        "abi": splits_module.primary_abi(all_native),
+        "supported_abis": list(splits_module.supported_abis()),
+        "parts": part_info,
+        "targets": [targets[name] for name in sorted(targets)],
+    }
+    _write(_natives_marker(paths, pkg), json.dumps(marker))
+
+
+def _validated_natives_marker(paths: Paths, pkg: str, parts: list[Path]) -> dict | None:
+    """The natives marker if it matches `parts`, this computer's supported ABIs, and all recorded files exist
+    with their recorded sizes and mtimes; None if missing, malformed or stale. Never opens the APK zips."""
+    from . import splits as splits_module
     try:
-        with zipfile.ZipFile(apk) as z:
-            native = {n.split("/")[1] for n in z.namelist() if n.startswith("lib/") and n.endswith(".so") and n.count("/") == 2}
-            abi = splits.primary_abi(native)
-            if abi is None:
-                return
-            prefix = f"lib/{abi}/"
-            for entry in z.infolist():
-                rel = PurePosixPath(entry.filename[len(prefix):])
-                if (not entry.filename.startswith(prefix) or entry.is_dir() or not rel.parts
-                        or rel.is_absolute() or ".." in rel.parts):
-                    continue
-                dest = lib.joinpath(*rel.parts)
-                with contextlib.suppress(OSError):
-                    if dest.stat().st_mtime_ns >= apk_mtime:
-                        continue
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
-                with z.open(entry) as src, open(tmp, "wb") as dst:
-                    shutil.copyfileobj(src, dst, 1 << 20)
-                os.replace(tmp, dest)
-    except (zipfile.BadZipFile, zipfile.LargeZipFile, RuntimeError, EOFError, ValueError) as e:
-        raise DexoptError(str(e)) from None
+        marker = json.loads(_natives_marker(paths, pkg).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError, UnicodeError):
+        return None
+    if not isinstance(marker, dict) or marker.get("version") != NATIVES_MARKER_VERSION:
+        return None
+    if marker.get("package") != pkg:
+        return None
+    supported = list(splits_module.supported_abis())
+    if marker.get("supported_abis") != supported:
+        return None
+    abi = marker.get("abi")
+    if abi is not None and (not isinstance(abi, str) or abi not in supported):
+        return None
+    saved_parts = marker.get("parts")
+    if not isinstance(saved_parts, list) or len(saved_parts) != len(parts):
+        return None
+    for saved, part in zip(saved_parts, parts):
+        if not isinstance(saved, dict):
+            return None
+        try:
+            st = os.stat(part)
+        except OSError:
+            return None
+        if (saved.get("path") != str(part)
+                or type(saved.get("size")) is not int or saved.get("size") != st.st_size
+                or type(saved.get("mtime_ns")) is not int or saved.get("mtime_ns") != st.st_mtime_ns):
+            return None
+        part_abi = saved.get("abi")
+        if part_abi is not None and (not isinstance(part_abi, str) or part_abi not in supported):
+            return None
+    targets = marker.get("targets")
+    if not isinstance(targets, list) or (abi is None) != (not targets):
+        return None
+    lib = paths.data(pkg) / f"{pkg}.apk_" / "lib"
+    for target in targets:
+        if not isinstance(target, dict):
+            return None
+        rel, size, mtime = target.get("path"), target.get("size"), target.get("mtime_ns")
+        if not isinstance(rel, str) or not rel or type(size) is not int or type(mtime) is not int:
+            return None
+        rel_path = PurePosixPath(rel)
+        if (rel_path.is_absolute() or not rel_path.parts or ".." in rel_path.parts
+                or rel_path.as_posix() != rel):
+            return None
+        try:
+            st = (lib.joinpath(*rel_path.parts)).stat()
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode) or st.st_size != size or st.st_mtime_ns != mtime:
+            return None
+    return marker
+
+
+def natives_ready(paths: Paths, pkg: str, apk: Path | None = None,
+                  splits: Sequence[Path] | None = None) -> bool:
+    """Whether the natives marker is current for this app's APK and split APKs and all its extracted files are
+    still there unchanged (cheap: only stats files, never opens an APK)."""
+    parts = _native_parts(paths, pkg, apk, splits)
+    return _validated_natives_marker(paths, pkg, parts) is not None
+
+
+def skip_natives_extraction(paths: Paths, pkg: str, apk: Path | None = None,
+                            splits: Sequence[Path] | None = None) -> bool:
+    """Whether ATL may skip extracting native libraries for this app: the marker is current and records native
+    libraries (an app without native code gets no ATL_SKIP_NATIVES_EXTRACTION: ATL has nothing to extract)."""
+    marker = _validated_natives_marker(paths, pkg, _native_parts(paths, pkg, apk, splits))
+    return marker is not None and marker.get("abi") is not None and bool(marker.get("targets"))
+
+
+def ensure_natives(paths: Paths, pkg: str, apk: Path | None = None,
+                   splits: Sequence[Path] | None = None) -> None:
+    """No-op when the natives marker is current; otherwise one extract_natives pass (existing files newer than
+    their APK are kept) rewrites the marker. Used by preparation and to bootstrap installs made by an older
+    starter that had no marker yet."""
+    parts = _native_parts(paths, pkg, apk, splits)
+    if _validated_natives_marker(paths, pkg, parts) is not None:
+        return
+    if splits is None:
+        extract_natives(paths, pkg, parts[0])
+    else:
+        extract_natives(paths, pkg, parts[0], splits)
 
 
 def stale_installed(paths: Paths) -> list[str]:
