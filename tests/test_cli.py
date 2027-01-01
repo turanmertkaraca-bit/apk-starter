@@ -1464,3 +1464,71 @@ def test_after_exit_microg_compile_failure_is_ignored(box, monkeypatch):
     assert dexopt.profile_learning_due(paths, str(gms))
     assert main([PKG], env={**box.env, "FAKE_ART_FAIL": "dex2oat"}) == 0
     assert dexopt.profile_learning_due(paths, str(gms))      # code stays as it was; tried again later
+
+
+def test_non_gms_start_exposes_only_validated_microg_profiles_with_profile_args(box):
+    from apk_starter.paths import Paths
+    baseline = _prof_size(20 * KIB, b"gms-baseline")
+    paths, _gms = _install_microg_gms(box, baseline)
+    assert main(["--install", str(box.apk)], env=box.env) == 0
+    assert dexopt.seed_microg_profiles(paths)
+    assert main([PKG], env={**box.env, "ATL_PROFILE_DIR": "/leak"}) == 0
+    rec = json.loads(box.record.read_text())
+    assert rec["profile_path"] is None
+    assert rec["profile_dir"] == str(dexopt.profiles_dir(paths))
+    assert "-Xjitsaveprofilinginfo" in rec["argv"]
+    # a corrupt profile file is never exposed, and no ProfileSaver flags are passed either
+    dexopt.microg_profile_path(paths, "com.google.android.gms").write_bytes(b"corrupt")
+    assert main([PKG], env={**box.env, "ATL_PROFILE_DIR": "/leak"}) == 0
+    rec = json.loads(box.record.read_text())
+    assert rec["profile_dir"] is None and "-Xjitsaveprofilinginfo" not in rec["argv"]
+
+
+def test_gms_start_seed_failure_does_not_expose_existing_microg_profiles(box, monkeypatch):
+    from apk_starter.paths import Paths
+    baseline = _prof_size(20 * KIB, b"gms-baseline")
+    paths, _gms = _install_microg_gms(box, baseline)
+    assert dexopt.seed_microg_profiles(paths)
+    apk = make_apk(box.tmp / "gmsapp.apk", manifest=axml_manifest(meta_data=["com.google.android.gms.version"]))
+    assert main(["--install", str(apk)], env=box.env) == 0
+
+    def fail(_paths):
+        raise OSError("boom")
+    monkeypatch.setattr(dexopt, "seed_microg_profiles", fail)
+    assert main([PKG], env={**box.env, "ATL_PROFILE_DIR": "/leak"}) == 0
+    rec = json.loads(box.record.read_text())
+    assert rec["profile_dir"] is None and "-Xjitsaveprofilinginfo" not in rec["argv"]
+
+
+def test_post_exit_learning_skips_while_another_app_is_active_or_memory_is_low(box, monkeypatch, capsys):
+    import apk_starter.cli as cli
+    from apk_starter.paths import Paths
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    baseline = _prof_size(20 * KIB, b"baseline")
+    learned = _prof_size(40 * KIB, b"learned")
+    apk = make_apk(box.tmp / "profile.apk", manifest=axml_manifest(),
+                   files={"assets/dexopt/baseline.prof": baseline})
+    assert main(["--install", str(apk)], env=box.env) == 0
+    paths = Paths.from_env(box.env)
+    loc = str(paths.apk(PKG))
+    rp = dexopt.runtime_profile_path(paths, loc)
+    rp.write_bytes(learned)
+    assert dexopt.profile_learning_due(paths, loc)
+    other = str(make_apk(box.tmp / "other.apk", manifest=axml_manifest(package="org.example.other")))
+    n = len(box.art())
+    capsys.readouterr()
+    with dexopt.urgent(paths, other):
+        cli._learn_profile(paths, box.env, loc)
+    assert [c for c in box.art()[n:] if c["prog"] == "dex2oat"] == []
+    assert dexopt.profile_learning_due(paths, loc)          # deferred to the next exit
+    assert "Preparing apps" not in capsys.readouterr().err
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 50)
+    cli._learn_profile(paths, box.env, loc)
+    assert [c for c in box.art()[n:] if c["prog"] == "dex2oat"] == []
+    assert dexopt.profile_learning_due(paths, loc)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    cli._learn_profile(paths, box.env, loc)
+    calls = [c for c in box.art()[n:] if c["prog"] == "dex2oat"]
+    assert len(calls) == 1 and "--compiler-filter=speed-profile" in calls[0]["args"]
+    assert not dexopt.profile_learning_due(paths, loc)

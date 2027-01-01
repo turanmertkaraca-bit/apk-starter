@@ -1,4 +1,6 @@
 import os
+import struct
+import zlib
 from pathlib import Path
 
 import pytest
@@ -13,6 +15,11 @@ from apk_starter.paths import Paths
 from apkgen import axml_manifest, make_apk
 
 P = Paths(Path("/nonexistent"), Path("/nonexistent"), Path("/app"))
+
+
+def _prof(raw: bytes) -> bytes:
+    payload = zlib.compress(raw)
+    return b"pro\x00010\x00" + bytes([1]) + struct.pack("<II", len(raw), len(payload)) + payload
 
 
 def info(path=Path("/x/a.apk"), target_sdk=34):
@@ -232,13 +239,24 @@ def test_profile_args_without_a_primary_profile(tmp_path):
 def test_atl_profile_dir_env_for_microg_profiles_and_cleanup(tmp_path):
     p = Paths(tmp_path / "d", tmp_path / "c", Path("/app"))
     assert "ATL_PROFILE_DIR" not in build_env(p, "org.example.demo", {"ATL_PROFILE_DIR": "/leak"})
+    p.apps_dir().mkdir(parents=True, exist_ok=True)
+    gms = p.apps_dir() / "com.google.android.gms.apk"
+    make_apk(gms, manifest=axml_manifest(package="com.google.android.gms"),
+             files={"assets/dexopt/baseline.prof": _prof(b"gms-baseline")})
     profile = dexopt.microg_profile_path(p, "com.google.android.gms")
-    profile.parent.mkdir(parents=True)
+    profile.parent.mkdir(parents=True, exist_ok=True)
     profile.write_bytes(b"")
     assert "ATL_PROFILE_DIR" not in build_env(p, "org.example.demo", {"ATL_PROFILE_DIR": "/leak"})
-    profile.write_bytes(b"profile-data")
+    profile.write_bytes(b"profile-data")          # non-empty but not a valid ART profile: not exposed
+    assert "ATL_PROFILE_DIR" not in build_env(p, "org.example.demo", {"ATL_PROFILE_DIR": "/leak"})
+    profile.write_bytes(_prof(b"learned-without-identity"))
+    assert "ATL_PROFILE_DIR" not in build_env(p, "org.example.demo", {"ATL_PROFILE_DIR": "/leak"})
+    assert dexopt.seed_microg_profiles(p) == [profile]
     env = build_env(p, "org.example.demo", {"ATL_PROFILE_DIR": "/leak"})
     assert env["ATL_PROFILE_DIR"] == str(dexopt.profiles_dir(p))
+    # an explicitly validated empty list (seeding skipped/failed) suppresses stale files as well
+    assert "ATL_PROFILE_DIR" not in build_env(p, "org.example.demo", {"ATL_PROFILE_DIR": "/leak"},
+                                               microg_profiles=[])
     # a primary profile alone does not set the microG directory
     profile.unlink()
     env = build_env(p, "org.example.demo", {"ATL_PROFILE_DIR": "/leak"},

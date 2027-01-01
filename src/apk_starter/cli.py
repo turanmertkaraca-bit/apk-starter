@@ -823,11 +823,13 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
                 profile = dexopt.launch_profile(paths, str(apk_path))
             except (StarterError, OSError):
                 profile = None
-            if uses_gms:
-                try:                                # seed/validate microG profiles loaded into the app's process
+            try:
+                if uses_gms:                        # seed/validate microG profiles loaded into the app's process
                     microg_profiles = dexopt.seed_microg_profiles(paths)
-                except (StarterError, OSError):
-                    microg_profiles = []
+                else:                               # only already validated profiles; never expose unseeded files
+                    microg_profiles = dexopt.active_microg_profiles(paths)
+            except (StarterError, OSError):
+                microg_profiles = []
             # Re-validate the natives marker now, after profile seeding: the APK, a split or an extracted
             # library may have changed since _prepare_start, and a stale skip flag would make ATL reuse
             # outdated native libraries. The check is only stats, never opens the APK.
@@ -837,7 +839,7 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
                                 app_id=app_id, splits=parts, profile=profile,
                                 profile_args=bool(microg_profiles))
             child_env = build_env(paths, info.package, env, profile=profile, settings=settings,
-                                  skip_natives=natives_skip)
+                                  skip_natives=natives_skip, microg_profiles=microg_profiles)
             if paths.meta(info.package).is_file():  # «last started» in the window
                 with contextlib.suppress(OSError):
                     paths.started(info.package).touch()
@@ -873,9 +875,10 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
 
 def _learn_profile(paths: Paths, env: Mapping[str, str], location: str) -> None:
     """Fold a newly learned runtime profile into the app's speed-profile code after the app ended (idle
-    priority, pauses whenever an app starts, at most every LEARN_PROFILE_MIN_INTERVAL_S after the first).
-    microG service packages loaded into the app's process are compiled the same way when their runtime profile
-    (ATL_PROFILE_DIR) is due; each failure is ignored and leaves that package's code as it was."""
+    priority, skipped while another app is active or memory is low, aborted if another app starts meanwhile,
+    at most every LEARN_PROFILE_MIN_INTERVAL_S after the first; the next exit retries). microG service packages
+    loaded into the app's process are compiled the same way when their runtime profile (ATL_PROFILE_DIR) is
+    due; each failure is ignored and leaves that package's code as it was."""
     try:
         due = []
         if dexopt.profile_learning_due(paths, location):
@@ -884,12 +887,14 @@ def _learn_profile(paths: Paths, env: Mapping[str, str], location: str) -> None:
             service = str(paths.apk(package))
             if service != location and Path(service).is_file() and dexopt.profile_learning_due(paths, service):
                 due.append(service)
-        if not due:
+        if not due or not dexopt.background_start_allowed(paths, dexopt.PROFILE):
             return
         _stderr(_("Preparing apps for this computer…"))
         for loc in due:
+            if not dexopt.background_start_allowed(paths, dexopt.PROFILE):
+                break
             try:
-                dexopt.compile_app(paths, env, loc, dexopt.PROFILE, idle=True)
+                dexopt.compile_app(paths, env, loc, dexopt.PROFILE, idle=True, abort_on_urgent=True)
             except (StarterError, OSError):
                 pass
     except (StarterError, OSError):

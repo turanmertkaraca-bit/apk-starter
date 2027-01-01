@@ -2,7 +2,7 @@
 import json
 import os
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from . import dexopt, microg
@@ -105,7 +105,8 @@ def build_command(paths: Paths, apk_path: Path, *, size: tuple[int, int], sdk: i
 
 
 def build_env(paths: Paths, pkg: str, base: Mapping[str, str], profile: Path | None = None,
-              settings: Settings | None = None, skip_natives: bool | None = None) -> dict[str, str]:
+              settings: Settings | None = None, skip_natives: bool | None = None,
+              microg_profiles: Sequence[Path] | None = None) -> dict[str, str]:
     env = dict(base)
     # microG's Billing bridge logs "Billing is disabled" hundreds of times per start; ATL drops log lines
     # whose tag is listed here (separate from ANDROID_LOG_TAGS, which stays the user's/ATL's business).
@@ -117,7 +118,11 @@ def build_env(paths: Paths, pkg: str, base: Mapping[str, str], profile: Path | N
     if profile is not None:                         # ATL registers it with VMRuntime.registerAppInfo() for ProfileSaver
         env["ATL_PROFILE_PATH"] = str(profile)
     env.pop("ATL_PROFILE_DIR", None)                # microG packages loaded into the app get <dir>/<package>.prof
-    if dexopt.microg_profiles_configured(paths):
+    # Only expose the microG profile directory for validated profiles belonging to the current service APKs;
+    # the caller passes the same list it used for profile_args (ProfileSaver flags), so registrations and flags
+    # always agree. Without an explicit list, validate without seeding (stats/JSON only, no APK zip open).
+    active_microg = dexopt.active_microg_profiles(paths) if microg_profiles is None else list(microg_profiles)
+    if active_microg:
         env["ATL_PROFILE_DIR"] = str(dexopt.profiles_dir(paths))
     # ATL otherwise opens and enumerates the APK (and every split) on each start to extract lib/<abi>/*; the
     # marker proves the starter already extracted all of them for exactly these APK files and they are intact

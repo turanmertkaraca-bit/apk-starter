@@ -379,9 +379,17 @@ def urgent_active(paths: Paths, own: str | None = None) -> bool:
     return False
 
 
+def background_start_allowed(paths: Paths, flt: str = PROFILE) -> bool:
+    """Whether an idle background compile may start now: no app is starting/running and enough memory is free."""
+    return not urgent_active(paths) and _background_memory_ok(flt)
+
+
 def _run(cmd: list[str], env: Mapping[str, str], idle: bool = False,
-         paused: Callable[[], bool] | None = None) -> subprocess.CompletedProcess:
-    """`paused`: asked every PAUSE_POLL_S; while it says yes the program is stopped (SIGSTOP), see urgent()."""
+         paused: Callable[[], bool] | None = None,
+         abort: Callable[[], bool] | None = None) -> subprocess.CompletedProcess | None:
+    """`paused`: asked every PAUSE_POLL_S; while it says yes the program is stopped (SIGSTOP), see urgent().
+    `abort`: asked every PAUSE_POLL_S; while it says yes the program is terminated instead of paused and
+    None is returned (post-exit profile learning retries at the next exit, never lingering behind an app)."""
     import signal
     import subprocess
     def lower_priority() -> None:
@@ -389,19 +397,36 @@ def _run(cmd: list[str], env: Mapping[str, str], idle: bool = False,
             os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
         with contextlib.suppress(OSError):
             os.nice(19)
+    if abort is not None and abort():
+        return None
     try:
         proc = subprocess.Popen(cmd, env=dict(env), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, preexec_fn=lower_priority if idle else None)
     except OSError as e:
         raise DexoptError(_("cannot run {program}: {reason}").format(program=cmd[0], reason=e.strerror)) from None
     stopped = False
+    poll = paused is not None or abort is not None
     try:
         while True:
             try:
-                _out, err = proc.communicate(timeout=PAUSE_POLL_S if paused is not None else None)
+                _out, err = proc.communicate(timeout=PAUSE_POLL_S if poll else None)
                 break
             except subprocess.TimeoutExpired:
-                if (want := paused()) != stopped:
+                if abort is not None and abort():
+                    if stopped:
+                        with contextlib.suppress(OSError):
+                            proc.send_signal(signal.SIGCONT)
+                        stopped = False
+                    with contextlib.suppress(OSError):
+                        proc.terminate()
+                    try:
+                        _out, err = proc.communicate(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        with contextlib.suppress(OSError):
+                            proc.kill()
+                        _out, err = proc.communicate()
+                    return None
+                if paused is not None and (want := paused()) != stopped:
                     with contextlib.suppress(OSError):
                         proc.send_signal(signal.SIGSTOP if want else signal.SIGCONT)
                     stopped = want
@@ -437,9 +462,13 @@ def microg_profile_path(paths: Paths, package: str) -> Path:
     return profiles_dir(paths) / f"{package}.prof"
 
 
-def _microg_profile_id_path(paths: Paths, package: str) -> Path:
-    profile = microg_profile_path(paths, package)
+def _profile_identity_path(profile: Path) -> Path:
+    """Sidecar recording which APK file a profile belongs to."""
     return profile.with_name(profile.name + MICROG_PROFILE_ID_SUFFIX)
+
+
+def _microg_profile_id_path(paths: Paths, package: str) -> Path:
+    return _profile_identity_path(microg_profile_path(paths, package))
 
 
 def runtime_profile_path(paths: Paths, location: str) -> Path:
@@ -457,6 +486,63 @@ def compiled_profile_path(paths: Paths, location: str) -> Path:
     profile ProfileSaver writes is corrupt/truncated (its magic may still be intact after a crash)."""
     rp = runtime_profile_path(paths, location)
     return rp.with_name(rp.name + ".compiled")
+
+
+def _apk_identity(location: str) -> dict | None:
+    """Path, size and mtime of an APK, stored in profile sidecars to reject profiles of another APK version."""
+    try:
+        st = os.stat(location)
+    except OSError:
+        return None
+    return {"path": os.fspath(Path(location)), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def _identity_payload(location: str) -> dict | None:
+    ident = _apk_identity(location)
+    if ident is None:
+        return None
+    return {**ident, "apk": _apk_id(location)}
+
+
+def _identity_matches(marker: object, location: str) -> bool:
+    if not isinstance(marker, dict):
+        return False
+    current = _apk_id(location)
+    if current is None:
+        return False
+    if any(k in marker for k in ("path", "size", "mtime_ns")):
+        ident = _apk_identity(location)
+        if ident is None or marker.get("path") != ident["path"] or marker.get("size") != ident["size"] \
+                or marker.get("mtime_ns") != ident["mtime_ns"]:
+            return False
+        if "apk" in marker and marker.get("apk") != current:
+            return False
+        return True
+    return marker.get("apk") == current          # legacy sidecar: [size, mtime_ns]
+
+
+def _profile_identity_status(paths: Paths, location: str,
+                             profile: Path | None = None) -> tuple[str, dict | None]:
+    """("match"|"mismatch"|"missing"|"corrupt", marker) for the profile's APK identity sidecar."""
+    path = _profile_identity_path(profile or runtime_profile_path(paths, location))
+    try:
+        marker = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "missing", None
+    except (OSError, ValueError, TypeError, UnicodeError):
+        return "corrupt", None
+    if not isinstance(marker, dict):
+        return "corrupt", None
+    return ("match" if _identity_matches(marker, location) else "mismatch"), marker
+
+
+def _write_profile_identity(paths: Paths, location: str, profile: Path | None = None) -> None:
+    payload = _identity_payload(location)
+    if payload is None:
+        return
+    path = _profile_identity_path(profile or runtime_profile_path(paths, location))
+    with contextlib.suppress(OSError):
+        _replace_bytes(path, json.dumps(payload).encode("utf-8"))
 
 
 def _baseline_bytes(location: str) -> bytes | None:
@@ -504,8 +590,8 @@ def _forget_summary(path: Path) -> None:
 
 
 def _remove_profile_file(path: Path) -> None:
-    """Delete a runtime/compiled/microG profile together with its summary sidecar."""
-    for f in (path, _profile_summary_cache_file(path)):
+    """Delete a runtime/compiled/microG profile together with its summary and APK identity sidecars."""
+    for f in (path, _profile_summary_cache_file(path), _profile_identity_path(path)):
         with contextlib.suppress(OSError):
             f.unlink()
     _forget_summary(path)
@@ -653,6 +739,13 @@ def _replace_bytes(path: Path, data: bytes) -> None:
     _forget_summary(path)
 
 
+@contextlib.contextmanager
+def _microg_profile_lock(paths: Paths, package: str) -> Iterator[None]:
+    """Serialise operations on a shared microG package profile across starter processes and app starts."""
+    with _flock(microg_profile_path(paths, package).with_name(package + ".lock")):
+        yield
+
+
 def _microg_profile_identity_matches(paths: Paths, location: str) -> bool:
     """Whether the microG profile of this location was already seeded/validated for the current APK (see
     seed_microg_profiles()); keeps _drop_stale_profile() from deleting a profile reseeded before the compile
@@ -660,25 +753,54 @@ def _microg_profile_identity_matches(paths: Paths, location: str) -> bool:
     package = _microg_package_for_location(paths, location)
     if package is None:
         return False
+    status, _marker = _profile_identity_status(paths, location, microg_profile_path(paths, package))
+    return status == "match"
+
+
+@contextlib.contextmanager
+def _shared_profile_lock(paths: Paths, location: str) -> Iterator[None]:
+    package = _microg_package_for_location(paths, location)
+    if package is None:
+        yield
+    else:
+        with _microg_profile_lock(paths, package):
+            yield
+
+
+def _load_state(paths: Paths, location: str) -> dict | None:
     try:
-        marker = json.loads(_microg_profile_id_path(paths, package).read_text(encoding="utf-8"))
+        state = json.loads(_state_file(paths, location).read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
-        return False
-    return isinstance(marker, dict) and marker.get("apk") == _apk_id(location)
+        return None
+    return state if isinstance(state, dict) else None
 
 
 def _drop_stale_profile(paths: Paths, location: str) -> None:
     """An APK update makes a profile recorded for the previous version invalid (its dex checksums do not
-    match): remove it (and its good copy) so the new version starts from its embedded baseline again."""
-    try:
-        state = json.loads(_state_file(paths, location).read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
+    match): remove it (and its good copy) so the new version starts from its embedded baseline again. A
+    missing/corrupt compile state no longer hides a stale APK: the profile's APK identity sidecar is checked
+    as well."""
+    state = _load_state(paths, location)
+    stale = isinstance(state, dict) and state.get("apk") != _apk_id(location)
+    if not stale and _profile_identity_status(paths, location)[0] == "mismatch":
+        stale = True
+    if not stale:
         return
-    if state.get("apk") != _apk_id(location):
-        if _microg_profile_identity_matches(paths, location):
-            return
-        for path in (runtime_profile_path(paths, location), compiled_profile_path(paths, location)):
-            _remove_profile_file(path)
+    if _microg_profile_identity_matches(paths, location):
+        return
+    for path in (runtime_profile_path(paths, location), compiled_profile_path(paths, location)):
+        _remove_profile_file(path)
+
+
+def _profile_good_bytes(paths: Paths, location: str) -> bytes | None:
+    good = compiled_profile_path(paths, location)
+    try:
+        good_bytes = good.read_bytes()
+    except OSError:
+        good_bytes = None
+    if good_bytes is not None and _summarize_profile_bytes(good_bytes) is not None:
+        return good_bytes
+    return None
 
 
 def launch_profile(paths: Paths, location: str) -> Path | None:
@@ -686,23 +808,47 @@ def launch_profile(paths: Paths, location: str) -> Path | None:
     Large apps with an embedded baseline profile start from a copy of that baseline, so ProfileSaver has a
     valid file from the APK's hot methods and only adds what is actually used; the file then accumulates
     across starts (and is folded into the compiled code, see profile_stale()). A corrupt/truncated runtime
-    profile is replaced by the last good compiled copy, else the embedded baseline."""
+    profile is replaced by the last good compiled copy, else the embedded baseline. An existing profile is
+    only reused when its APK identity sidecar (or a legacy compile state for the exact current APK) proves it
+    belongs to this APK; otherwise it is dropped and reseeded, and registration is gated on the current
+    preferred_filter() being speed-profile. The fast path stays stats/JSON only (never opens the APK zip)."""
+    with _shared_profile_lock(paths, location):
+        return _launch_profile_locked(paths, location)
+
+
+def _launch_profile_locked(paths: Paths, location: str) -> Path | None:
     _drop_stale_profile(paths, location)
     path = runtime_profile_path(paths, location)
+    current = _apk_id(location)
+    state = _load_state(paths, location)
+    valid_state = isinstance(state, dict) and current is not None and state.get("apk") == current
     if _profile_summary(path) is not None:
-        # Fast path: already profile-managed. Parsing a 177 MB APK's 17k zip entries in Python inside the
-        # Flatpak takes ~1.1 s on the tablet, too much to add to every start just to look for the baseline.
-        return path
+        identity_status, _marker = _profile_identity_status(paths, location, path)
+        if identity_status == "match":
+            # A sidecar written for this exact APK path/size/mtime proves the profile identity. If a current
+            # compile state says something other than speed-profile, verify the policy instead of trusting it.
+            trusted = (preferred_filter(location) == PROFILE if valid_state
+                       and state.get("filter") not in (None, PROFILE) else True)
+        elif identity_status == "mismatch":
+            trusted = False
+        else:
+            # Missing/corrupt sidecar: only a current legacy compile state with speed-profile vouches.
+            trusted = valid_state and state.get("filter") == PROFILE
+            if trusted:
+                _write_profile_identity(paths, location, path)
+        if trusted:
+            # Fast path: already profile-managed and verified for this APK without parsing the APK zip.
+            return path
+        # Existing profile cannot be trusted for this APK/policy: drop it (the good copy for a changed APK
+        # was already removed by _drop_stale_profile; otherwise it may still be reseeded below).
+        with contextlib.suppress(OSError):
+            _remove_profile_file(path)
     if preferred_filter(location) != PROFILE:
+        with contextlib.suppress(OSError):
+            _remove_profile_file(compiled_profile_path(paths, location))
         return None
-    good = compiled_profile_path(paths, location)
-    try:
-        good_bytes = good.read_bytes()
-    except OSError:
-        good_bytes = None
-    if good_bytes is not None and _summarize_profile_bytes(good_bytes) is not None:
-        data = good_bytes
-    else:
+    data = _profile_good_bytes(paths, location)
+    if data is None:
         data = _baseline_bytes(location)
         if data is None:
             return None
@@ -710,41 +856,31 @@ def launch_profile(paths: Paths, location: str) -> Path | None:
         _replace_bytes(path, data)
     except OSError:
         return None
-    return path if _profile_summary(path) is not None else None
+    if _profile_summary(path) is None:
+        with contextlib.suppress(OSError):
+            _remove_profile_file(path)
+        return None
+    _write_profile_identity(paths, location, path)
+    return path
 
 
 def _microg_profile_identity(paths: Paths, location: str, package: str) -> tuple[bool, dict | None]:
     """Whether the existing microG profile belongs to the current service APK, plus its identity marker.
-    Without a marker the last compile state tells the APK identity; with neither, an existing valid profile is
-    kept (a starter that never wrote a marker must not lose learned data)."""
-    current = _apk_id(location)
-    try:
-        marker = json.loads(_microg_profile_id_path(paths, package).read_text(encoding="utf-8"))
-        marker_seen = True
-    except FileNotFoundError:
-        marker = None
-        marker_seen = False
-    except (OSError, ValueError, TypeError):
-        marker = None
-        marker_seen = True              # corrupt marker: treat as an old identity
-    if marker_seen:
-        ok = isinstance(marker, dict) and marker.get("apk") == current
-        return ok, marker if isinstance(marker, dict) else None
-    try:
-        state = json.loads(_state_file(paths, location).read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        state = None
-    if isinstance(state, dict) and state.get("apk") != current:
-        return False, None
-    return True, None
-
-
-def _seed_microg_profile(paths: Paths, package: str, location: str) -> Path | None:
-    profile = microg_profile_path(paths, package)
-    marker = _microg_profile_id_path(paths, package)
+    Without a marker the last compile state tells the APK identity; with neither identity information the
+    profile is not trusted (it is reseeded from the current service APK's baseline)."""
     current = _apk_id(location)
     if current is None:
-        return None
+        return False, None
+    status, marker = _profile_identity_status(paths, location, microg_profile_path(paths, package))
+    if status != "missing":
+        return status == "match", marker
+    state = _load_state(paths, location)
+    return (isinstance(state, dict) and state.get("apk") == current), None
+
+
+def _seed_microg_profile_locked(paths: Paths, package: str, location: str) -> Path | None:
+    profile = microg_profile_path(paths, package)
+    marker = _microg_profile_id_path(paths, package)
     identity_ok, marker_state = _microg_profile_identity(paths, location, package)
     if not identity_ok:
         for stale in (profile, compiled_profile_path(paths, location)):
@@ -771,10 +907,18 @@ def _seed_microg_profile(paths: Paths, package: str, location: str) -> Path | No
         if _profile_summary(profile) is None:      # e.g. an unreadable/unknown baseline format
             _remove_profile_file(profile)
             return None
-    if marker_state != {"apk": current}:
+    payload = _identity_payload(location)
+    if payload is not None and marker_state != payload:
         with contextlib.suppress(OSError):
-            _replace_bytes(marker, json.dumps({"apk": current}).encode("utf-8"))
+            _replace_bytes(marker, json.dumps(payload).encode("utf-8"))
     return profile
+
+
+def _seed_microg_profile(paths: Paths, package: str, location: str) -> Path | None:
+    if _apk_id(location) is None:
+        return None
+    with _microg_profile_lock(paths, package):
+        return _seed_microg_profile_locked(paths, package, location)
 
 
 def seed_microg_profiles(paths: Paths) -> list[Path]:
@@ -798,32 +942,51 @@ def seed_microg_profiles(paths: Paths) -> list[Path]:
     return active
 
 
-def microg_profiles_configured(paths: Paths) -> bool:
-    """Whether any microG service package has a non-empty runtime profile for ATL_PROFILE_DIR."""
+def active_microg_profiles(paths: Paths) -> list[Path]:
+    """Installed microG service profiles that are valid ART profiles belonging to the current service APK
+    (without seeding; cheap stats/JSON only). Used to expose ATL_PROFILE_DIR only for validated profiles."""
+    active: list[Path] = []
     for package in MICROG_PROFILE_PACKAGES:
-        path = microg_profile_path(paths, package)
-        try:
-            if path.is_file() and path.stat().st_size > 0:
-                return True
-        except OSError:
+        location = paths.apk(package)
+        if not location.is_file():
             continue
-    return False
+        profile = microg_profile_path(paths, package)
+        if _profile_summary(profile) is None:
+            continue
+        identity_ok, _marker = _microg_profile_identity(paths, str(location), package)
+        if identity_ok:
+            active.append(profile)
+    return active
 
 
-def _embedded_profile(location: str, dest: Path) -> Path | None:
-    """Extract the APK's baseline profile (and its metadata, if present) into `dest` for dex2oat."""
+def microg_profiles_configured(paths: Paths) -> bool:
+    """Whether any microG service package has a valid runtime profile for the current APK for ATL_PROFILE_DIR."""
+    return bool(active_microg_profiles(paths))
+
+
+def _copy_profile_meta(location: str, dest: Path) -> None:
+    """Copy the APK's optional baseline.profm next to a materialized baseline profile."""
     import zipfile
-    data = _baseline_bytes(location)
+    try:
+        with zipfile.ZipFile(location) as z:
+            if PROFILE_META_ENTRY in z.namelist():
+                (dest / "baseline.profm").write_bytes(z.read(PROFILE_META_ENTRY))
+    except (OSError, zipfile.BadZipFile, RuntimeError, EOFError, ValueError, KeyError):
+        pass
+
+
+def _embedded_profile(location: str, dest: Path, data: bytes | None = None) -> Path | None:
+    """Extract the APK's baseline profile (and its metadata, if present) into `dest` for dex2oat."""
+    if data is None:
+        data = _baseline_bytes(location)
     if data is None:
         return None
     try:
         dest.mkdir(parents=True, exist_ok=True)
         (dest / "baseline.prof").write_bytes(data)
-        with zipfile.ZipFile(location) as z:
-            if PROFILE_META_ENTRY in z.namelist():
-                (dest / "baseline.profm").write_bytes(z.read(PROFILE_META_ENTRY))
-    except (OSError, zipfile.BadZipFile, RuntimeError, EOFError, ValueError, KeyError):
+    except OSError:
         return None
+    _copy_profile_meta(location, dest)
     return dest / "baseline.prof"
 
 
@@ -852,6 +1015,19 @@ def _select_profile(location: str, runtime_profile: Path | None,
             "is_baseline": True, "baseline": baseline}
 
 
+def _materialize_profile(location: str, dest: Path, choice: Mapping) -> Path | None:
+    """Write already-selected profile bytes into `dest` for dex2oat's --profile-file (no re-read race)."""
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        target = dest / "baseline.prof"
+        target.write_bytes(choice["data"])
+    except OSError:
+        return None
+    if choice["source"] == "baseline":
+        _copy_profile_meta(location, dest)
+    return target
+
+
 def _extract_profile(location: str, dest: Path, runtime_profile: Path | None = None,
                      compiled_profile: Path | None = None) -> Path | None:
     """Write a profile into `dest` for dex2oat's --profile-file. A valid runtime profile recorded by ART's
@@ -861,12 +1037,7 @@ def _extract_profile(location: str, dest: Path, runtime_profile: Path | None = N
     choice = _select_profile(location, runtime_profile, compiled_profile)
     if choice is None:
         return None
-    if choice["source"] == "baseline":
-        return _embedded_profile(location, dest)
-    dest.mkdir(parents=True, exist_ok=True)
-    target = dest / "baseline.prof"
-    target.write_bytes(choice["data"])
-    return target
+    return _materialize_profile(location, dest, choice)
 
 
 def _state_snapshot_raw(location: str, state: Mapping) -> int:
@@ -938,11 +1109,23 @@ def profile_learning_due(paths: Paths, location: str) -> bool:
     delta = summary["raw"] - _state_snapshot_raw(location, state)
     if state.get("profile") is None:
         return delta >= LEARN_PROFILE_FIRST_RAW_DELTA
+    now = time.time()
+    raw_last = state.get("profile_at")
     try:
-        last = float(state.get("profile_at", 0))
+        if isinstance(raw_last, bool):
+            raise ValueError
+        last = float(raw_last)
+        if not (0 < last < float("inf")):
+            raise ValueError
     except (TypeError, ValueError):
-        last = 0
-    elapsed = time.time() - last
+        # Legacy state without a valid profile_at must not treat 0 (epoch) as decades-old and compile
+        # immediately without growth. Anchor the interval policy at now and persist the migration.
+        last = now
+        migrated = dict(state)
+        migrated["profile_at"] = int(now)
+        with contextlib.suppress(OSError):
+            _write(_state_file(paths, location), json.dumps(migrated))
+    elapsed = now - last
     if elapsed < LEARN_PROFILE_MIN_INTERVAL_S:
         return False
     if delta >= LEARN_PROFILE_RAW_DELTA:
@@ -950,11 +1133,18 @@ def profile_learning_due(paths: Paths, location: str) -> bool:
     return elapsed >= LEARN_PROFILE_MAX_INTERVAL_S
 
 
+_PROFILE_UNSET = object()
+
+
 def _dex2oat(paths: Paths, env: Mapping[str, str], location: str, context: str, flt: str, idle: bool,
-             keep: Callable[[], bool] = lambda: True, pausable: bool = True) -> bool:
+             keep: Callable[[], bool] = lambda: True, pausable: bool = True,
+             profile_choice: Mapping | None | object = _PROFILE_UNSET,
+             abort_on_urgent: bool = False) -> bool:
     """Compile into a private directory next to the target, then rename: never rewrite a mapped file.
     False if `keep()` said no after the compile (somebody else was faster): nothing is replaced.
-    `pausable`: stopped while another app is being started (urgent()); not for the runtime, which every start needs."""
+    `pausable`: stopped while another app is being started (urgent()); not for the runtime, which every start needs.
+    `profile_choice`: profile bytes selected once by the caller (no runtime-file re-read race); for a learn
+    compile `abort_on_urgent` terminates dex2oat instead of pausing indefinitely when another app starts."""
     out = cache_file(paths, location, env)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.parent / f".apk-starter-{os.getpid()}-{time.monotonic_ns()}"
@@ -970,15 +1160,22 @@ def _dex2oat(paths: Paths, env: Mapping[str, str], location: str, context: str, 
                 f"--boot-image={boot_image(paths)}", f"--class-loader-context={context}",
                 f"--compiler-filter={flt}"]
         if flt == PROFILE:
-            profile = _extract_profile(location, tmp / "profile", runtime_profile_path(paths, location))
+            if profile_choice is _PROFILE_UNSET:
+                profile_choice = _select_profile(location, runtime_profile_path(paths, location))
+            profile = (_materialize_profile(location, tmp / "profile", profile_choice)
+                       if isinstance(profile_choice, Mapping) else None)
             if profile is None:
                 raise DexoptError(_("no baseline profile in {file}").format(file=location))
             args.append(f"--profile-file={profile}")
         args.append(f"-j{jobs}")
         # an urgent compile runs inside the starting app's own urgent() mark and must not pause itself; an
         # idle background compile must pause whenever any app starts, including the one it compiles for
-        proc = _run(args, env, idle,
-                    (lambda: urgent_active(paths, own=None if idle else location)) if pausable else None)
+        abort = (lambda: urgent_active(paths, own=None)) if abort_on_urgent else None
+        paused = None if abort_on_urgent else (
+            (lambda: urgent_active(paths, own=None if idle else location)) if pausable else None)
+        proc = _run(args, env, idle, paused, abort=abort)
+        if proc is None:
+            return False
         if proc.returncode != 0 or not (tmp / out.name).is_file():
             raise DexoptError(_failure(proc))
         if not keep():
@@ -1081,83 +1278,104 @@ def _background_lock(paths: Paths) -> Path:
 
 
 def compile_app(paths: Paths, env: Mapping[str, str], location: str, flt: str, idle: bool = False,
-                is_urgent: bool = False) -> None:
+                is_urgent: bool = False, abort_on_urgent: bool = False) -> None:
     """dex2oat for the APK at `location` (the path ATL is given). Skipped if another process compiles it,
     unless `is_urgent` (the app is being started, inside urgent()): then the app gets its code now if it has
     none, whoever else works on it. While an app is being started, the compile of every other app is paused.
     Idle (background) compiles also need the single background slot, enough free memory and an app eligible for
     automatic preparation (small, or large with a baseline profile): on the tablet concurrent dex2oat processes
-    or a large FULL compile push the running app into swap."""
+    or a large FULL compile push the running app into swap. `abort_on_urgent` (post-exit profile learning)
+    skips when another app is already active and aborts instead of pausing if one starts meanwhile."""
     if idle and not is_urgent:
+        if abort_on_urgent and urgent_active(paths):
+            return
         if not background_eligible(location) or not _background_memory_ok(flt):
             return
         with _flock(_background_lock(paths), blocking=False) as slot:
             if not slot:
                 return
-            _compile_app_now(paths, env, location, flt, idle, is_urgent)
+            _compile_app_now(paths, env, location, flt, idle, is_urgent, abort_on_urgent)
     else:
-        _compile_app_now(paths, env, location, flt, idle, is_urgent)
+        _compile_app_now(paths, env, location, flt, idle, is_urgent, abort_on_urgent)
 
 
 def _compile_app_now(paths: Paths, env: Mapping[str, str], location: str, flt: str, idle: bool,
-                     is_urgent: bool) -> None:
+                     is_urgent: bool, abort_on_urgent: bool = False) -> None:
+    if abort_on_urgent and urgent_active(paths):
+        return
     lock = paths.cache_home / "apk-starter" / "locks" / (cache_file(paths, location).name + ".lock")
     with _flock(lock, blocking=False) as got:
         if not got and (not is_urgent or app_filter(paths, location) is not None):
             return
-        _drop_stale_profile(paths, location)
-        apk = _apk_id(location)
+        if abort_on_urgent and urgent_active(paths):
+            return
+        apk = None
         choice = None
         runtime_present = False
-        if flt == PROFILE:
-            rp = runtime_profile_path(paths, location)
-            runtime_present = rp.exists()
-            good = compiled_profile_path(paths, location)
-            choice = _select_profile(location, rp, good)
-            if choice is not None and runtime_present and choice["source"] != "runtime":
-                # Replace a corrupt/truncated runtime profile with the fallback before dex2oat, so an already
-                # invalid file cannot be passed on even if the compile itself fails.
-                with contextlib.suppress(OSError):
-                    _replace_bytes(rp, choice["data"])
-        if _dex2oat(paths, env, location, app_context(paths), flt, idle,
-                    keep=(lambda: True) if got else (lambda: app_filter(paths, location) is None),
-                    # an urgent compile happens inside the start's urgent() mark (primary app and the microG
-                    # packages it loads); it must never pause itself on that mark
-                    pausable=not is_urgent):
-            state = {"key": app_key(paths), "apk": apk, "filter": flt}
-            if flt == PROFILE and choice is not None:
-                data, summary = choice["data"], choice["summary"]
-                baseline = choice["baseline"]
+        # One snapshot of the profile per compile: select its bytes once (under the shared microG profile
+        # lock for shared profiles), then pass those exact bytes to dex2oat and the state/good-copy update.
+        with _shared_profile_lock(paths, location):
+            _drop_stale_profile(paths, location)
+            apk = _apk_id(location)
+            if flt == PROFILE:
                 rp = runtime_profile_path(paths, location)
+                runtime_present = rp.exists()
                 good = compiled_profile_path(paths, location)
-                # Keep the profile that was actually compiled as the good-copy fallback (atomic rename).
-                with contextlib.suppress(OSError):
-                    _replace_bytes(good, data)
-                if choice["is_baseline"]:
-                    state["profile"] = None
-                    state["profile_at"] = 0
-                    state["snapshot"] = dict(summary)
-                    # Repair a corrupt/invalid runtime profile that was already there (a missing one is seeded
-                    # at the next launch, not resurrected here).
-                    if runtime_present and choice["source"] != "runtime":
-                        with contextlib.suppress(OSError):
-                            _replace_bytes(rp, data)
-                elif summary["raw"] > PROFILE_RAW_CAP_BYTES and baseline is not None:
-                    # Bound growth: after this successful compile, reset ProfileSaver's file to the embedded
-                    # baseline (natural decay) and record that baseline as the compiled snapshot.
-                    state["profile"] = None
-                    state["profile_at"] = 0
-                    state["snapshot"] = _fallback_summary(baseline)
+                choice = _select_profile(location, rp, good)
+                if choice is not None and runtime_present and choice["source"] != "runtime":
+                    # Replace a corrupt/truncated runtime profile with the fallback before dex2oat, so an
+                    # already invalid file cannot be passed on even if the compile itself fails.
                     with contextlib.suppress(OSError):
-                        _replace_bytes(rp, baseline)
-                else:
-                    state["profile"] = dict(summary)
-                    state["profile_at"] = int(time.time())
-                    state["snapshot"] = dict(summary)
-                    if runtime_present and choice["source"] == "compiled":
-                        with contextlib.suppress(OSError):
-                            _replace_bytes(rp, data)
-            _write(_state_file(paths, location), json.dumps(state))
+                        _replace_bytes(rp, choice["data"])
+        call_kw: dict = {"keep": (lambda: True) if got else (lambda: app_filter(paths, location) is None),
+                         # an urgent compile happens inside the start's urgent() mark (primary app and the
+                         # microG packages it loads); it must never pause itself on that mark
+                         "pausable": not is_urgent}
+        if flt == PROFILE:
+            call_kw["profile_choice"] = choice
+        if abort_on_urgent:
+            call_kw["abort_on_urgent"] = True
+        if _dex2oat(paths, env, location, app_context(paths), flt, idle, **call_kw):
+            state = {"key": app_key(paths), "apk": apk, "filter": flt}
+            with _shared_profile_lock(paths, location):
+                if flt == PROFILE and choice is not None:
+                    data, summary = choice["data"], choice["summary"]
+                    baseline = choice["baseline"]
+                    rp = runtime_profile_path(paths, location)
+                    good = compiled_profile_path(paths, location)
+                    # Keep the profile that was actually compiled as the good-copy fallback (atomic rename).
+                    with contextlib.suppress(OSError):
+                        _replace_bytes(good, data)
+                    if choice["is_baseline"]:
+                        state["profile"] = None
+                        state["profile_at"] = 0
+                        state["snapshot"] = dict(summary)
+                        # Repair a corrupt/invalid runtime profile that was already there (a missing one is
+                        # seeded at the next launch, not resurrected here); keep a valid profile another app
+                        # or ProfileSaver wrote meanwhile.
+                        if runtime_present and choice["source"] != "runtime" \
+                                and _profile_summary(rp) is None:
+                            with contextlib.suppress(OSError):
+                                _replace_bytes(rp, data)
+                    elif summary["raw"] > PROFILE_RAW_CAP_BYTES and baseline is not None:
+                        # Bound growth: after this successful compile, reset ProfileSaver's file to the
+                        # embedded baseline (natural decay) and record that baseline as the compiled snapshot.
+                        state["profile"] = None
+                        state["profile_at"] = 0
+                        state["snapshot"] = _fallback_summary(baseline)
+                        if _profile_summary(rp) == summary:
+                            with contextlib.suppress(OSError):
+                                _replace_bytes(rp, baseline)
+                    else:
+                        state["profile"] = dict(summary)
+                        state["profile_at"] = int(time.time())
+                        state["snapshot"] = dict(summary)
+                        if runtime_present and choice["source"] == "compiled" \
+                                and _profile_summary(rp) is None:
+                            with contextlib.suppress(OSError):
+                                _replace_bytes(rp, data)
+                    _write_profile_identity(paths, location)
+                _write(_state_file(paths, location), json.dumps(state))
 
 
 NATIVES_MARKER_VERSION = 1

@@ -1347,3 +1347,230 @@ def test_microg_profile_learning_uses_package_profile_and_stale_gating(art, tmp_
     assert dexopt.compiled_profile_path(art.paths, loc).read_bytes() == learned
     assert not dexopt.profile_stale(art.paths, loc) and not dexopt.profile_learning_due(art.paths, loc)
     assert dexopt.stale_installed(art.paths) == []
+
+
+@pytest.mark.parametrize("damage", ["missing", "corrupt"])
+def test_launch_profile_drops_old_profile_when_state_damaged_and_apk_updated(art, tmp_path, monkeypatch, damage):
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    baseline = _prof_size(20 * KIB, b"baseline-v1")
+    learned = _prof_size(30 * KIB, b"learned-v1")
+    apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
+                   files={"assets/dexopt/baseline.prof": baseline})
+    loc = str(apk)
+    assert dexopt.launch_profile(art.paths, loc) is not None
+    rp = dexopt.runtime_profile_path(art.paths, loc)
+    good = dexopt.compiled_profile_path(art.paths, loc)
+    rp.write_bytes(learned)
+    dexopt.compile_app(art.paths, art.env, loc, dexopt.PROFILE)
+    assert good.read_bytes() == learned
+    state_file = dexopt._state_file(art.paths, loc)
+    if damage == "missing":
+        state_file.unlink()
+    else:
+        state_file.write_text("{kaputt")
+    old = apk.stat()
+    baseline2 = _prof_size(20 * KIB, b"baseline-v2")
+    updated = make_apk(tmp_path / "updated.apk", manifest=axml_manifest(),
+                       files={"assets/dexopt/baseline.prof": baseline2})
+    apk.write_bytes(updated.read_bytes())
+    os.utime(apk, ns=(old.st_atime_ns, old.st_mtime_ns + 10**9))
+    assert dexopt.launch_profile(art.paths, loc) == rp
+    assert rp.read_bytes() == baseline2
+    assert not good.exists()
+
+
+def test_launch_profile_does_not_register_when_preferred_filter_is_not_speed_profile(art, tmp_path, monkeypatch):
+    small = make_apk(tmp_path / "small.apk", manifest=axml_manifest())
+    loc = str(small)
+    rp = dexopt.runtime_profile_path(art.paths, loc)
+    rp.parent.mkdir(parents=True, exist_ok=True)
+    rp.write_bytes(_prof_size(20 * KIB))
+    assert dexopt.launch_profile(art.paths, loc) is None
+    assert not rp.exists()
+    # a valid compile state with another filter does not open the profile gate either
+    state_file = dexopt._state_file(art.paths, loc)
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(json.dumps({"key": dexopt.app_key(art.paths),
+                                      "apk": dexopt._apk_id(loc), "filter": dexopt.QUICK}))
+    rp.write_bytes(_prof_size(20 * KIB))
+    assert dexopt.launch_profile(art.paths, loc) is None
+    assert not rp.exists()
+    # an APK update that removes the baseline profile (large -> QUICK) drops the old profile as well
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    baseline = _prof_size(20 * KIB, b"baseline")
+    big = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
+                   files={"assets/dexopt/baseline.prof": baseline})
+    big_loc = str(big)
+    assert dexopt.launch_profile(art.paths, big_loc) is not None
+    dexopt.compile_app(art.paths, art.env, big_loc, dexopt.PROFILE)
+    old = big.stat()
+    updated = make_apk(tmp_path / "big-plain.apk", manifest=axml_manifest(),
+                       files={"assets/other.bin": b"x" * 100})
+    big.write_bytes(updated.read_bytes())
+    os.utime(big, ns=(old.st_atime_ns, old.st_mtime_ns + 10**9))
+    assert dexopt.preferred_filter(big_loc) != dexopt.PROFILE
+    assert dexopt.launch_profile(art.paths, big_loc) is None
+    assert not dexopt.runtime_profile_path(art.paths, big_loc).exists()
+    assert not dexopt.compiled_profile_path(art.paths, big_loc).exists()
+
+
+def test_microg_profiles_are_validated_by_summary_and_apk_identity(art, tmp_path):
+    apps = art.paths.apps_dir()
+    apps.mkdir(parents=True)
+    gms = apps / "com.google.android.gms.apk"
+    baseline = _prof_size(20 * KIB, b"gms-v1")
+    make_apk(gms, manifest=axml_manifest(package="com.google.android.gms"),
+             files={"assets/dexopt/baseline.prof": baseline})
+    profile = dexopt.microg_profile_path(art.paths, "com.google.android.gms")
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    profile.write_bytes(b"not-a-profile")
+    assert dexopt.active_microg_profiles(art.paths) == []
+    assert not dexopt.microg_profiles_configured(art.paths)
+    # a valid profile with no APK identity is not exposed either
+    profile.write_bytes(_prof_size(20 * KIB, b"unidentified"))
+    assert dexopt.active_microg_profiles(art.paths) == []
+    assert dexopt.seed_microg_profiles(art.paths) == [profile]
+    assert profile.read_bytes() == baseline
+    assert dexopt.active_microg_profiles(art.paths) == [profile]
+    assert dexopt.microg_profiles_configured(art.paths)
+    # a sidecar naming another APK hides a valid profile
+    marker = dexopt._microg_profile_id_path(art.paths, "com.google.android.gms")
+    marker.write_text(json.dumps({"apk": [0, 0]}))
+    assert dexopt.active_microg_profiles(art.paths) == []
+    assert not dexopt.microg_profiles_configured(art.paths)
+    assert dexopt.seed_microg_profiles(art.paths) == [profile]
+    # a service update is not exposed with the old APK's valid profile
+    old = gms.stat()
+    baseline2 = _prof_size(20 * KIB, b"gms-v2")
+    updated = make_apk(tmp_path / "gms2.apk", manifest=axml_manifest(package="com.google.android.gms"),
+                       files={"assets/dexopt/baseline.prof": baseline2})
+    gms.write_bytes(updated.read_bytes())
+    os.utime(gms, ns=(old.st_atime_ns, old.st_mtime_ns + 10**9))
+    assert dexopt.active_microg_profiles(art.paths) == []
+    assert dexopt.seed_microg_profiles(art.paths) == [profile]
+    assert profile.read_bytes() == baseline2
+    assert dexopt.active_microg_profiles(art.paths) == [profile]
+
+
+def test_profile_compile_uses_selected_snapshot_not_reread(art, tmp_path, monkeypatch):
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    baseline = _prof_size(20 * KIB, b"baseline")
+    selected = _prof_size(30 * KIB, b"selected-snapshot")
+    later = _prof_size(35 * KIB, b"concurrent-rewrite")
+    apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
+                   files={"assets/dexopt/baseline.prof": baseline})
+    loc = str(apk)
+    rp = dexopt.runtime_profile_path(art.paths, loc)
+    rp.parent.mkdir(parents=True, exist_ok=True)
+    rp.write_bytes(selected)
+    real = dexopt._select_profile
+    rewrote = []
+
+    def select(location, runtime_profile, compiled_profile=None):
+        choice = real(location, runtime_profile, compiled_profile)
+        if runtime_profile == rp and not rewrote:
+            rewrote.append(True)
+            rp.write_bytes(later)               # another app/ProfileSaver rewrites the shared file
+        return choice
+
+    monkeypatch.setattr(dexopt, "_select_profile", select)
+    dexopt.compile_app(art.paths, art.env, loc, dexopt.PROFILE)
+    assert rewrote
+    assert art.calls()[-1]["profile_sha256"] == hashlib.sha256(selected).hexdigest()
+    state = json.loads(dexopt._state_file(art.paths, loc).read_text())
+    assert state["profile"] == dexopt._summarize_profile_bytes(selected)
+    assert dexopt.compiled_profile_path(art.paths, loc).read_bytes() == selected
+    assert rp.read_bytes() == later
+
+
+def test_shared_microg_profile_seed_takes_the_profile_lock(art):
+    apps = art.paths.apps_dir()
+    apps.mkdir(parents=True)
+    baseline = _prof_size(20 * KIB, b"gms-baseline")
+    gms = apps / "com.google.android.gms.apk"
+    make_apk(gms, manifest=axml_manifest(package="com.google.android.gms"),
+             files={"assets/dexopt/baseline.prof": baseline})
+    profile = dexopt.microg_profile_path(art.paths, "com.google.android.gms")
+    with dexopt._microg_profile_lock(art.paths, "com.google.android.gms"):
+        t = _in_thread(lambda: dexopt.seed_microg_profiles(art.paths))
+        time.sleep(0.2)
+        assert t.is_alive()
+    t.join(5)
+    assert not t.is_alive()
+    assert profile.read_bytes() == baseline
+
+
+def test_legacy_state_without_valid_profile_at_does_not_compile_without_growth(art, tmp_path, monkeypatch):
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    baseline = _prof_size(20 * KIB, b"baseline")
+    learned = _prof_size(40 * KIB, b"learned")
+    apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
+                   files={"assets/dexopt/baseline.prof": baseline})
+    loc = str(apk)
+    rp = dexopt.runtime_profile_path(art.paths, loc)
+    state_file = dexopt._state_file(art.paths, loc)
+    dexopt.compile_app(art.paths, art.env, loc, dexopt.PROFILE, idle=True)
+    rp.write_bytes(learned)
+    dexopt.compile_app(art.paths, art.env, loc, dexopt.PROFILE, idle=True)
+    # legacy state: profile recorded, but profile_at missing or invalid. Small growth must not trigger the
+    # 48 h max-age branch immediately just because 0 is treated as the epoch.
+    rp.write_bytes(_prof_size(42 * KIB, b"small-change"))
+    assert dexopt.profile_stale(art.paths, loc)
+    for bad in ("missing", "garbage", None, 0, -5):
+        state = json.loads(state_file.read_text())
+        if bad == "missing":
+            state.pop("profile_at", None)
+        else:
+            state["profile_at"] = bad
+        state_file.write_text(json.dumps(state))
+        assert not dexopt.profile_learning_due(art.paths, loc)
+        migrated = json.loads(state_file.read_text())
+        assert migrated["profile_at"] > 0                     # anchored at now, not the epoch
+    # once the anchored interval really passed, the 48 h bounded-age policy still applies
+    state = json.loads(state_file.read_text())
+    state["profile_at"] -= dexopt.LEARN_PROFILE_MIN_INTERVAL_S + 1
+    state_file.write_text(json.dumps(state))
+    assert not dexopt.profile_learning_due(art.paths, loc)
+    state["profile_at"] -= dexopt.LEARN_PROFILE_MAX_INTERVAL_S + 1
+    state_file.write_text(json.dumps(state))
+    assert dexopt.profile_learning_due(art.paths, loc)
+
+
+def test_learning_compile_skips_when_another_app_is_active(art, tmp_path, monkeypatch):
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    loc = str(make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
+                       files={"assets/dexopt/baseline.prof": _prof_size(20 * KIB, b"baseline")}))
+    other = str(make_apk(tmp_path / "other.apk", manifest=axml_manifest(package="org.example.other")))
+    with dexopt.urgent(art.paths, other):
+        dexopt.compile_app(art.paths, art.env, loc, dexopt.PROFILE, idle=True, abort_on_urgent=True)
+    assert art.calls() == [] and dexopt.app_filter(art.paths, loc) is None
+    dexopt.compile_app(art.paths, art.env, loc, dexopt.PROFILE, idle=True, abort_on_urgent=True)
+    assert dexopt.app_filter(art.paths, loc) == dexopt.PROFILE
+
+
+def test_learning_compile_aborts_when_another_app_starts_and_retries_next_time(art, tmp_path, monkeypatch):
+    monkeypatch.setattr(dexopt, "BACKGROUND_FULL_MAX_BYTES", 10)
+    monkeypatch.setattr(dexopt, "memory_available_mb", lambda: 1000)
+    loc = str(make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
+                       files={"assets/dexopt/baseline.prof": _prof_size(20 * KIB, b"baseline")}))
+    other = str(make_apk(tmp_path / "other.apk", manifest=axml_manifest(package="org.example.other")))
+    ticks = tmp_path / "ticks"
+    art.env["FAKE_ART_TICKS"] = str(ticks)
+    t = _in_thread(lambda: dexopt.compile_app(art.paths, art.env, loc, dexopt.PROFILE,
+                                              idle=True, abort_on_urgent=True))
+    _wait_for(lambda: ticks.exists() and len(ticks.read_text()) >= 2)
+    began = time.monotonic()
+    with dexopt.urgent(art.paths, other):
+        t.join(3)
+        assert not t.is_alive(), "learn compile lingered paused behind another app"
+        assert time.monotonic() - began < 2
+    assert len(ticks.read_text()) < 15
+    assert dexopt.app_filter(art.paths, loc) is None
+    cache = dexopt.cache_file(art.paths, loc).parent
+    assert not [p for p in cache.iterdir() if p.is_dir()]      # aborted temp dir cleaned up
+    art.env.pop("FAKE_ART_TICKS")
+    dexopt.compile_app(art.paths, art.env, loc, dexopt.PROFILE, idle=True, abort_on_urgent=True)
+    assert dexopt.app_filter(art.paths, loc) == dexopt.PROFILE
