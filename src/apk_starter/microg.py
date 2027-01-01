@@ -177,13 +177,19 @@ def setup(paths: Paths, env: Mapping[str, str], lang: str | None, report: Callab
 
 
 def _symlink(link: Path, target: Path) -> None:
-    if link.is_symlink() and link.readlink() == target:
-        return
-    if link.is_symlink():
-        link.unlink()
-    elif link.exists():
-        return                  # a real file or folder: leave it alone
-    link.symlink_to(target)
+    try:
+        if link.is_symlink():
+            if link.readlink() == target:
+                return
+            link.unlink()
+        elif link.exists():
+            return                  # a real file or folder: leave it alone
+    except OSError:
+        pass                        # e.g. unreadable parent/link: try to create the link below
+    try:
+        link.symlink_to(target)
+    except FileExistsError:
+        pass
 
 
 def link_into(paths: Paths, pkg: str) -> None:
@@ -195,7 +201,10 @@ def link_into(paths: Paths, pkg: str) -> None:
         name = f"{mpkg}.apk_"
         shared = paths.data(mpkg) / name
         link = base / name
-        if link.is_symlink() and link.readlink() == shared and shared.is_dir():
-            continue                                # already linked: no mkdir per start
+        try:
+            if link.is_symlink() and link.readlink() == shared and shared.is_dir():
+                continue                            # already linked: no mkdir per start
+        except OSError:
+            pass                                    # unreadable link info: fall through and (re)create it
         shared.mkdir(parents=True, exist_ok=True)
         _symlink(link, shared)

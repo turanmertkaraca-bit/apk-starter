@@ -107,6 +107,9 @@ def build_command(paths: Paths, apk_path: Path, *, size: tuple[int, int], sdk: i
 def build_env(paths: Paths, pkg: str, base: Mapping[str, str], profile: Path | None = None,
               settings: Settings | None = None, skip_natives: bool | None = None) -> dict[str, str]:
     env = dict(base)
+    # microG's Billing bridge logs "Billing is disabled" hundreds of times per start; ATL drops log lines
+    # whose tag is listed here (separate from ANDROID_LOG_TAGS, which stays the user's/ATL's business).
+    env.setdefault("ATL_QUIET_LOG_TAGS", "Billing")
     data = paths.data(pkg)
     data.mkdir(parents=True, exist_ok=True)
     env["ANDROID_APP_DATA_DIR"] = str(data)

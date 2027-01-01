@@ -2,7 +2,9 @@
 import hashlib
 import json
 import os
+import re
 import struct
+import threading
 import time
 import types
 import zlib
@@ -113,6 +115,89 @@ def test_runtime_key_without_flatpak_uses_build_info(art, tmp_path, monkeypatch)
     k1 = dexopt.runtime_key(p)
     (prefix / "share/apk-starter/build-info").write_text("atl_commit=2\n")
     assert dexopt.runtime_key(p) != k1
+
+
+def test_runtime_key_sidecar_hits_across_prefix_change_and_rejects_corrupt_keys(art, tmp_path, monkeypatch):
+    monkeypatch.setattr(dexopt, "FLATPAK_INFO", tmp_path / "missing")
+    raw = "atl_commit=1\nart_commit=2\n"
+    prefix1 = tmp_path / "mount-a"
+    (prefix1 / "share/apk-starter").mkdir(parents=True)
+    (prefix1 / "share/apk-starter/build-info").write_text(raw)
+    p1 = Paths(art.paths.data_home, art.paths.cache_home, prefix1)
+    expected = "build-info-" + hashlib.sha256(raw.encode()).hexdigest()[:16]
+    assert dexopt.runtime_key(p1) == expected
+    cache = dexopt._state_dir(p1) / "runtime-key.json"
+    saved = json.loads(cache.read_text())
+    assert saved["key"] == expected
+    assert len(saved["stamp"]) == 4 and all(type(x) is int for x in saved["stamp"])
+    assert str(prefix1) not in json.dumps(saved)
+    # AppImage: the same build mounted under a new prefix path has the same stat identity; the sidecar hits
+    prefix2 = tmp_path / "mount-b"
+    prefix1.rename(prefix2)
+    p2 = Paths(art.paths.data_home, art.paths.cache_home, prefix2)
+    saved["key"] = "build-info-0123456789abcdef"
+    cache.write_text(json.dumps(saved))
+    assert dexopt.runtime_key(p2) == "build-info-0123456789abcdef"
+    # a corrupt/unexpected key format is never trusted: recompute and replace the sidecar
+    for bad in ("build-info-XYZ", "app-0123456789abcdef", "build-info-0123456789abcde",
+                "build-info-0123456789abcdef0", None, 123):
+        saved["key"] = bad
+        cache.write_text(json.dumps(saved))
+        assert dexopt.runtime_key(p2) == expected
+        saved = json.loads(cache.read_text())
+        assert saved["key"] == expected
+    # stale raw/stamp are rejected as well
+    for field, bad in (("stamp", [1, 2, 3, 4]), ("raw", raw + "#old")):
+        saved[field] = bad
+        saved["key"] = "build-info-0123456789abcdef"
+        cache.write_text(json.dumps(saved))
+        assert dexopt.runtime_key(p2) == expected
+        saved = json.loads(cache.read_text())
+    cache.write_text("{kaputt")
+    assert dexopt.runtime_key(p2) == expected
+
+
+def test_app_key_sidecar_hits_across_prefix_change_and_rejects_corrupt_keys(art, tmp_path, monkeypatch):
+    import zipfile
+    monkeypatch.setattr(dexopt, "FLATPAK_INFO", tmp_path / "missing")
+    raw = "atl_commit=1\nart_commit=2\nbionic_commit=3\n"
+    prefix1 = tmp_path / "mount-a"
+    bi = prefix1 / "share/apk-starter/build-info"
+    bi.parent.mkdir(parents=True)
+    bi.write_text(raw)
+    jar_dir = prefix1 / "lib/java/dex/android_translation_layer"
+    jar_dir.mkdir(parents=True)
+    (prefix1 / "lib/art").mkdir(parents=True)
+    with zipfile.ZipFile(jar_dir / "api-impl.jar", "w") as z:
+        z.writestr("classes.dex", b"dex-v1")
+    p1 = Paths(art.paths.data_home, art.paths.cache_home, prefix1)
+    key = dexopt.app_key(p1)
+    assert re.fullmatch(r"app-[0-9a-f]{16}", key)
+    cache = dexopt._state_dir(p1) / "app-key.json"
+    saved = json.loads(cache.read_text())
+    assert saved["key"] == key and len(saved["stamp"]) == 4 and all(type(x) is int for x in saved["stamp"])
+    prefix2 = tmp_path / "mount-b"
+    prefix1.rename(prefix2)
+    p2 = Paths(art.paths.data_home, art.paths.cache_home, prefix2)
+    saved["key"] = "app-0123456789abcdef"
+    cache.write_text(json.dumps(saved))
+    assert dexopt.app_key(p2) == "app-0123456789abcdef"
+    for bad in ("app-XYZ", "app-0123456789abcde", "build-info-0123456789abcdef", "", None):
+        saved["key"] = bad
+        cache.write_text(json.dumps(saved))
+        assert dexopt.app_key(p2) == key
+        saved = json.loads(cache.read_text())
+        assert saved["key"] == key
+    for field, bad in (("api_impl", "0" * 16), ("raw", raw + "#old"), ("stamp", [1, 2, 3, 4])):
+        saved[field] = bad
+        saved["key"] = "app-0123456789abcdef"
+        cache.write_text(json.dumps(saved))
+        assert dexopt.app_key(p2) == key
+        saved = json.loads(cache.read_text())
+    # corrupt digest cache and corrupt JSON are rejected too
+    (dexopt._state_dir(p2) / "api-impl.json").write_text(json.dumps({"stamp": "x", "digest": "not-hex"}))
+    cache.write_text("{kaputt")
+    assert dexopt.app_key(p2) == key
 
 
 def test_app_key_tracks_the_api_impl_jar_dex_and_art(art, tmp_path):
@@ -681,6 +766,195 @@ def test_profile_summary_sidecar_does_not_hide_corrupt_or_changed_profiles(tmp_p
     p.write_bytes(data)
     dexopt._PROFILE_SUMMARY_CACHE.clear()
     assert dexopt._profile_summary(p) == summary
+
+
+def test_profile_summary_sidecar_key_and_corrupt_or_stale_sidecar(tmp_path):
+    data = _prof(_raw(40 * KIB))
+    p = tmp_path / "runtime.prof"
+    p.write_bytes(data)
+    summary = dexopt._profile_summary(p)
+    cache = dexopt._profile_summary_cache_file(p)
+    st = p.stat()
+    key = dexopt._profile_summary_key(p, st)
+    assert len(key) == 6 and key[1] == st.st_size and key[-1] == st.st_dev
+    saved = json.loads(cache.read_text())
+    assert saved["key"] == list(key) and saved["summary"] == summary
+    # corrupt JSON sidecar: rejected by _load_summary_sidecar and repaired by the next summary
+    cache.write_text("{kaputt")
+    assert dexopt._load_summary_sidecar(p, key) is dexopt._NO_CACHE
+    dexopt._PROFILE_SUMMARY_CACHE.clear()
+    assert dexopt._profile_summary(p) == summary
+    assert json.loads(cache.read_text())["key"] == list(key)
+    # stale keys: old 5-element schema, wrong device/inode/of path, wrong size
+    good = json.loads(cache.read_text())
+    for bad_key in (list(key)[:5], [key[0], key[1], key[2], key[3], key[4], st.st_dev + 1],
+                    [key[0] + ".old", *key[1:]], [key[0], key[1] + 1, *key[2:]]):
+        saved = {**good, "key": bad_key}
+        cache.write_text(json.dumps(saved))
+        assert dexopt._load_summary_sidecar(p, key) is dexopt._NO_CACHE
+        dexopt._PROFILE_SUMMARY_CACHE.clear()
+        assert dexopt._profile_summary(p) == summary
+        assert json.loads(cache.read_text())["key"] == list(key)
+    # malformed summary payload is rejected as well
+    for bad_summary in ({"sha256": "x", "size": len(data), "raw": 40 * KIB},
+                        {"sha256": summary["sha256"], "size": len(data) + 1, "raw": summary["raw"]},
+                        {"sha256": summary["sha256"], "size": len(data), "raw": -1}):
+        cache.write_text(json.dumps({"key": list(key), "summary": bad_summary}))
+        assert dexopt._load_summary_sidecar(p, key) is dexopt._NO_CACHE
+
+
+def test_profile_summary_skips_cache_for_coarse_timestamps(tmp_path, monkeypatch):
+    coarse = types.SimpleNamespace(st_mtime_ns=1_000_000_000, st_ctime_ns=2_000_000_000)
+    fine = types.SimpleNamespace(st_mtime_ns=1_000_000_001, st_ctime_ns=2_000_000_000)
+    assert dexopt._coarse_timestamps(coarse)
+    assert not dexopt._coarse_timestamps(fine)
+    data = _prof(_raw(40 * KIB))
+    p = tmp_path / "runtime.prof"
+    p.write_bytes(data)
+    summary = dexopt._profile_summary(p)
+    cache = dexopt._profile_summary_cache_file(p)
+    dexopt._PROFILE_SUMMARY_CACHE.clear()
+    cache.unlink()
+    monkeypatch.setattr(dexopt, "_coarse_timestamps", lambda _st: True)
+    assert dexopt._profile_summary(p) == summary
+    assert not cache.exists() and not dexopt._PROFILE_SUMMARY_CACHE
+
+
+def test_profile_summary_sidecar_concurrent_writes_stay_valid(tmp_path):
+    data = _prof(_raw(40 * KIB))
+    p = tmp_path / "runtime.prof"
+    p.write_bytes(data)
+    summary = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "raw": 40 * KIB}
+    key = dexopt._profile_summary_key(p, p.stat())
+    barrier = threading.Barrier(8)
+    errors = []
+
+    def worker():
+        try:
+            barrier.wait(timeout=5)
+            for _ in range(10):
+                dexopt._store_summary_sidecar(p, key, summary)
+                assert dexopt._load_summary_sidecar(p, key) == summary
+        except BaseException as e:
+            errors.append(e)
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert not errors and all(not t.is_alive() for t in threads)
+    cache = dexopt._profile_summary_cache_file(p)
+    saved = json.loads(cache.read_text())
+    assert saved == {"key": list(key), "summary": summary}
+    assert not [f for f in p.parent.iterdir() if f.name.endswith(".tmp")]
+
+
+def test_replacing_or_removing_profiles_cleans_summary_sidecar(tmp_path):
+    p = tmp_path / "runtime.prof"
+    p.write_bytes(_prof(_raw(20 * KIB)))
+    old_summary = dexopt._profile_summary(p)
+    cache = dexopt._profile_summary_cache_file(p)
+    assert old_summary is not None and cache.is_file()
+    new_bytes = _prof(_raw(20 * KIB, b"new"))
+    dexopt._replace_bytes(p, new_bytes)
+    assert p.read_bytes() == new_bytes and not cache.exists()
+    assert not dexopt._PROFILE_SUMMARY_CACHE
+    assert dexopt._profile_summary(p)["sha256"] == hashlib.sha256(new_bytes).hexdigest()
+    assert cache.is_file()
+    dexopt._remove_profile_file(p)
+    assert not p.exists() and not cache.exists() and not dexopt._PROFILE_SUMMARY_CACHE
+
+
+def test_drop_stale_profile_removes_profile_sidecars(art, tmp_path):
+    apk = make_apk(tmp_path / "big.apk", manifest=axml_manifest(),
+                   files={"assets/dexopt/baseline.prof": _prof_size(20 * KIB, b"baseline")})
+    loc = str(apk)
+    rp = dexopt.runtime_profile_path(art.paths, loc)
+    good = dexopt.compiled_profile_path(art.paths, loc)
+    rp.parent.mkdir(parents=True, exist_ok=True)
+    rp.write_bytes(_prof_size(40 * KIB, b"old-runtime"))
+    good.write_bytes(_prof_size(40 * KIB, b"old-good"))
+    assert dexopt._profile_summary(rp) is not None and dexopt._profile_summary(good) is not None
+    rp_sidecar, good_sidecar = dexopt._profile_summary_cache_file(rp), dexopt._profile_summary_cache_file(good)
+    assert rp_sidecar.is_file() and good_sidecar.is_file()
+    state_file = dexopt._state_file(art.paths, loc)
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(json.dumps({"key": dexopt.app_key(art.paths), "apk": [0, 0],
+                                      "filter": dexopt.PROFILE}))
+    dexopt._drop_stale_profile(art.paths, loc)
+    assert not rp.exists() and not good.exists()
+    assert not rp_sidecar.exists() and not good_sidecar.exists()
+    assert not [k for k in dexopt._PROFILE_SUMMARY_CACHE if k[0] in (str(rp), str(good))]
+
+
+def test_seed_microg_profile_cleanup_removes_sidecars(art, tmp_path):
+    apps = art.paths.apps_dir()
+    apps.mkdir(parents=True)
+    gms = apps / "com.google.android.gms.apk"
+    make_apk(gms, manifest=axml_manifest(package="com.google.android.gms"))
+    profile = dexopt.microg_profile_path(art.paths, "com.google.android.gms")
+    good = dexopt.compiled_profile_path(art.paths, str(gms))
+    marker = dexopt._microg_profile_id_path(art.paths, "com.google.android.gms")
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    profile.write_bytes(_prof_size(20 * KIB, b"old-profile"))
+    good.write_bytes(_prof_size(20 * KIB, b"old-good"))
+    marker.write_text(json.dumps({"apk": [0, 0]}))
+    assert dexopt._profile_summary(profile) is not None and dexopt._profile_summary(good) is not None
+    profile_sidecar, good_sidecar = dexopt._profile_summary_cache_file(profile), dexopt._profile_summary_cache_file(good)
+    assert profile_sidecar.is_file() and good_sidecar.is_file()
+    assert dexopt.seed_microg_profiles(art.paths) == []
+    assert not profile.exists() and not good.exists() and not marker.exists()
+    assert not profile_sidecar.exists() and not good_sidecar.exists()
+    # corrupt profile with a current marker and no baseline: removed together with its sidecar
+    marker.write_text(json.dumps({"apk": dexopt._apk_id(str(gms))}))
+    profile.write_bytes(b"corrupt")
+    assert dexopt._profile_summary(profile) is None and profile_sidecar.is_file()
+    assert dexopt.seed_microg_profiles(art.paths) == []
+    assert not profile.exists() and not profile_sidecar.exists()
+
+
+def test_write_temp_names_are_unique_across_threads(tmp_path, monkeypatch):
+    target = tmp_path / "state.json"
+    barrier = threading.Barrier(2)
+    real_write_text = Path.write_text
+
+    def synced_write_text(self, data, *args, **kwargs):
+        result = real_write_text(self, data, *args, **kwargs)
+        if self != target and self.name.endswith(".tmp"):
+            barrier.wait(timeout=5)
+        return result
+    monkeypatch.setattr(Path, "write_text", synced_write_text)
+    errors = []
+
+    def worker(n):
+        try:
+            dexopt._write(target, json.dumps({"n": n}))
+        except BaseException as e:
+            errors.append(e)
+    threads = [threading.Thread(target=worker, args=(n,)) for n in (1, 2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert not errors and all(not t.is_alive() for t in threads)
+    assert json.loads(target.read_text()) in ({"n": 1}, {"n": 2})
+    assert not [f for f in tmp_path.iterdir() if f.name.endswith(".tmp")]
+
+
+def test_clean_stale_tmp_removes_old_atomic_temp_files(art):
+    state, profiles = dexopt._state_dir(art.paths), dexopt.profiles_dir(art.paths)
+    state.mkdir(parents=True, exist_ok=True)
+    profiles.mkdir(parents=True, exist_ok=True)
+    old = time.time() - dexopt.STALE_TMP_S - 10
+    stale = [state / "state.json.1.2.tmp", profiles / ".runtime.prof.summary.1.2.tmp"]
+    fresh = [state / "fresh.json.1.3.tmp", profiles / ".other.prof.summary.tmp"]
+    for f in stale + fresh:
+        f.write_text("partial")
+    for f in stale:
+        os.utime(f, (old, old))
+    dexopt.clean_stale_tmp(art.paths, art.env)
+    assert all(not f.exists() for f in stale)
+    assert all(f.exists() for f in fresh)
 
 
 def test_runtime_profile_overrides_embedded_baseline_profile(art, tmp_path, monkeypatch):

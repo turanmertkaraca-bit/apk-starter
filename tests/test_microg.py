@@ -132,6 +132,31 @@ def test_no_microg_installed_no_links(box):  # noqa: F811
     assert not list((box.data / "data" / PKG).glob("*.apk_"))
 
 
+def test_link_into_falls_through_when_symlink_check_raises_oserror(tmp_path, monkeypatch):
+    from pathlib import Path
+    paths = Paths(tmp_path / "d", tmp_path / "c", tmp_path / "p")
+    paths.apps_dir().mkdir(parents=True)
+    for service in microg.SERVICES:
+        paths.apk(service).write_bytes(b"apk")
+    pkg = "org.example.app"
+    paths.data(pkg).mkdir(parents=True)
+    real = Path.is_symlink
+    raised = []
+
+    def flaky(self):
+        if self.parent == paths.data(pkg) and self.name.endswith(".apk_"):
+            raised.append(self.name)
+            raise OSError("EIO")
+        return real(self)
+    monkeypatch.setattr(Path, "is_symlink", flaky)
+    microg.link_into(paths, pkg)
+    assert raised
+    for service in microg.SERVICES:
+        link = paths.data(pkg) / f"{service}.apk_"
+        assert os.path.islink(link)
+        assert os.readlink(link) == str(paths.data(service) / f"{service}.apk_")
+
+
 def test_test_build_makes_no_menu_entries(box, monkeypatch):  # noqa: F811
     """The portal's entries would start stable (no --branch): a test build's apps start from its window."""
     from apk_starter import cli

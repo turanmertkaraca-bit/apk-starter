@@ -104,6 +104,29 @@ def test_navigation_bar_tooltips_in_german(tmp_path, prefix, monkeypatch):
     assert env["ATL_NAVIGATION_TOOLTIPS"] == "Zurück\nStartseite der App\nOffene Seiten der App"
 
 
+def test_catalog_retries_after_a_transient_oserror(monkeypatch):
+    calls = []
+
+    class _Catalog:
+        def gettext(self, message):
+            return f"de:{message}"
+
+    def translate(domain, localedir=None, languages=None, class_=None, fallback=False):
+        calls.append((domain, localedir, fallback))
+        if len(calls) == 1:
+            raise OSError("locale folder temporarily unreadable")
+        return _Catalog()
+    monkeypatch.setattr(gettext, "translation", translate)
+    monkeypatch.setattr(gettext, "bindtextdomain", lambda _domain, _localedir=None: "/nonexistent")
+    monkeypatch.setattr(i18n, "_CATALOG_KEY", None)
+    monkeypatch.setattr(i18n, "_CATALOG", None)
+    for var in ("LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"):
+        monkeypatch.delenv(var, raising=False)
+    assert i18n._catalog() is None and len(calls) == 1
+    assert i18n._catalog().gettext("x") == "de:x" and len(calls) == 2
+    assert i18n._("x") == "de:x" and len(calls) == 2
+
+
 def test_help_in_japanese_and_english_fallback(tmp_path, prefix, monkeypatch, capsys):
     monkeypatch.setenv("LANGUAGE", "ja")
     assert main(["--help"], env=_env(tmp_path, prefix)) == 0

@@ -89,6 +89,16 @@ def test_build_env_uses_preloaded_settings_and_optional_natives_hint(tmp_path):
     assert build_env(p, "org.a", {}, settings=settings, skip_natives=False).get("ATL_SKIP_NATIVES_EXTRACTION") is None
 
 
+def test_build_env_defaults_quiet_log_tags_without_overriding_the_user(tmp_path):
+    p = Paths(tmp_path / "d", tmp_path / "c", Path("/app"))
+    env = build_env(p, "org.example.demo", {})
+    assert env["ATL_QUIET_LOG_TAGS"] == "Billing" and "ANDROID_LOG_TAGS" not in env
+    custom = build_env(p, "org.example.demo", {"ATL_QUIET_LOG_TAGS": "Billing:Foo"})
+    assert custom["ATL_QUIET_LOG_TAGS"] == "Billing:Foo"
+    cleared = build_env(p, "org.example.demo", {"ATL_QUIET_LOG_TAGS": ""})
+    assert cleared["ATL_QUIET_LOG_TAGS"] == ""
+
+
 def test_deprecated_ngl_gsk_renderer_is_mapped_to_gl(tmp_path):
     p = Paths(tmp_path / "d", tmp_path / "c", Path("/app"))
     assert build_env(p, "org.example.demo", {"GSK_RENDERER": "ngl"})["GSK_RENDERER"] == "gl"

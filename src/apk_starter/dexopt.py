@@ -19,6 +19,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import stat
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -79,6 +80,9 @@ MICROG_PROFILE_PACKAGES = ("com.google.android.gms", "com.android.vending")
 MICROG_PROFILE_ID_SUFFIX = ".apk-id"
 STALE_TMP_S = 3600
 PAUSE_POLL_S = 0.2      # how often a running compile looks whether an app is being started
+_BUILD_INFO_KEY_RE = re.compile(r"build-info-[0-9a-f]{16}")
+_APP_KEY_RE = re.compile(r"app-[0-9a-f]{16}")
+_API_IMPL_DIGEST_RE = re.compile(r"[0-9a-f]{16}")
 # On the 1.9 GB tablet a FULL compile of a large APK (WhatsApp 177 MB: 6+ min, ~800 MB RSS and >1 GB swap on four
 # threads) never finished while the app ran, and its memory pressure made the running app slower, not faster.
 # Automatic background FULL compiles are only worth it for small apps; big apps keep QUICK (verify + ART's JIT)
@@ -140,11 +144,14 @@ def _build_info_bytes(paths: Paths) -> bytes:
 
 
 def _file_stamp(path: Path) -> list:
+    """Stat identity of a prefix file, without its absolute path: an AppImage mounts the same build at a new
+    prefix on every run and its runtime-key.json/app-key.json cache must still hit (the content is compared as
+    well)."""
     try:
         st = path.stat()
     except OSError:
-        return [str(path)]
-    return [str(path), st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino]
+        return [None]
+    return [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino]
 
 
 def runtime_key(paths: Paths) -> str:
@@ -159,7 +166,7 @@ def runtime_key(paths: Paths) -> str:
         try:
             saved = json.loads(cache.read_text(encoding="utf-8"))
             if (isinstance(saved, dict) and saved.get("stamp") == stamp and saved.get("raw") == text
-                    and isinstance(saved.get("key"), str) and saved["key"].startswith("build-info-")):
+                    and isinstance(saved.get("key"), str) and _BUILD_INFO_KEY_RE.fullmatch(saved["key"])):
                 return saved["key"]
         except (OSError, ValueError, TypeError):
             pass
@@ -196,7 +203,8 @@ def _api_impl_fingerprint(paths: Paths) -> str | None:
     cache = _state_dir(paths) / "api-impl.json"
     try:
         saved = json.loads(cache.read_text(encoding="utf-8"))
-        if saved["stamp"] == stamp and saved["digest"]:
+        if (isinstance(saved, dict) and saved.get("stamp") == stamp
+                and isinstance(saved.get("digest"), str) and _API_IMPL_DIGEST_RE.fullmatch(saved["digest"])):
             return saved["digest"]
     except (OSError, ValueError, KeyError, TypeError):
         pass
@@ -242,7 +250,7 @@ def app_key(paths: Paths) -> str:
                 saved = json.loads(cache.read_text(encoding="utf-8"))
                 if (isinstance(saved, dict) and saved.get("stamp") == stamp and saved.get("raw") == text
                         and saved.get("api_impl") == api_impl
-                        and isinstance(saved.get("key"), str) and saved["key"].startswith("app-")):
+                        and isinstance(saved.get("key"), str) and _APP_KEY_RE.fullmatch(saved["key"])):
                     return saved["key"]
             except (OSError, ValueError, TypeError):
                 pass
@@ -332,9 +340,15 @@ def _flock(path: Path, blocking: bool = True) -> Iterator[bool]:
         yield True
 
 
+def _tmp_file(path: Path) -> Path:
+    """Atomic-write temp next to `path`; unique per process, call and (monotonic) time, so concurrent writers
+    in threads of one process (the window's background work) never share a temp file."""
+    return path.with_name(f"{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+
+
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp = _tmp_file(path)
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
 
@@ -458,7 +472,9 @@ def _baseline_bytes(location: str) -> bytes | None:
     return data
 
 
-_PROFILE_SUMMARY_CACHE: dict[tuple[str, int, int, int, int], dict | None] = {}
+# (path, size, mtime_ns, ctime_ns, inode, device)
+_PROFILE_SUMMARY_KEY = tuple[str, int, int, int, int, int]
+_PROFILE_SUMMARY_CACHE: dict[_PROFILE_SUMMARY_KEY, dict | None] = {}
 _PROFILE_SUMMARY_CACHE_MAX = 32
 _NO_CACHE = object()
 
@@ -466,6 +482,33 @@ _NO_CACHE = object()
 def _profile_summary_cache_file(path: Path) -> Path:
     """Sidecar next to a runtime profile: its summary is recomputed whenever the profile's stat identity changes."""
     return path.with_name(f".{path.name}.summary")
+
+
+def _profile_summary_key(path: Path, st: os.stat_result) -> _PROFILE_SUMMARY_KEY:
+    """Stat identity of a profile file: path, size, mtime, ctime, inode and device. The device guards against
+    inode collisions across filesystems (e.g. the cache living on another mount after a move)."""
+    return (os.fspath(path), st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_dev)
+
+
+def _coarse_timestamps(st: os.stat_result) -> bool:
+    """Whole-second timestamps (FAT, some FUSE filesystems) cannot distinguish a fast, same-size in-place
+    rewrite of the file by stat identity alone; do not trust a cached summary for such a file."""
+    return st.st_mtime_ns % 1_000_000_000 == 0 and st.st_ctime_ns % 1_000_000_000 == 0
+
+
+def _forget_summary(path: Path) -> None:
+    """Drop in-process cached summaries of `path` (after it was deleted or atomically replaced)."""
+    name = os.fspath(path)
+    for key in [k for k in _PROFILE_SUMMARY_CACHE if k[0] == name]:
+        del _PROFILE_SUMMARY_CACHE[key]
+
+
+def _remove_profile_file(path: Path) -> None:
+    """Delete a runtime/compiled/microG profile together with its summary sidecar."""
+    for f in (path, _profile_summary_cache_file(path)):
+        with contextlib.suppress(OSError):
+            f.unlink()
+    _forget_summary(path)
 
 
 def _cached_summary(summary: object, size: int) -> dict | None:
@@ -479,10 +522,10 @@ def _cached_summary(summary: object, size: int) -> dict | None:
     return _NO_CACHE
 
 
-def _load_summary_sidecar(path: Path, key: tuple[str, int, int, int, int]) -> object:
-    """The cached summary of `path` from its sidecar if it belongs to this exact file identity; _NO_CACHE if not.
-    A corrupt/truncated profile is only ever cached as None for its own stat identity; any rewrite (new size,
-    mtime, ctime or inode) falls through to full validation."""
+def _load_summary_sidecar(path: Path, key: _PROFILE_SUMMARY_KEY) -> object:
+    """The cached summary of `path` from its sidecar if it belongs to this exact file identity (size, mtime,
+    ctime, inode and device); _NO_CACHE if not. A corrupt/truncated profile is only ever cached as None for its
+    own stat identity; any rewrite (new size, mtime, ctime, inode or device) falls through to full validation."""
     cache = _profile_summary_cache_file(path)
     try:
         saved = json.loads(cache.read_text(encoding="utf-8"))
@@ -496,7 +539,7 @@ def _load_summary_sidecar(path: Path, key: tuple[str, int, int, int, int]) -> ob
     return None if checked is None else dict(checked)
 
 
-def _store_summary_sidecar(path: Path, key: tuple[str, int, int, int, int], summary: dict | None) -> None:
+def _store_summary_sidecar(path: Path, key: _PROFILE_SUMMARY_KEY, summary: dict | None) -> None:
     try:
         _replace_bytes(_profile_summary_cache_file(path),
                        json.dumps({"key": list(key), "summary": summary}).encode("utf-8"))
@@ -537,30 +580,34 @@ def _summarize_profile_bytes(data: bytes) -> dict | None:
 
 def _profile_summary(path: Path) -> dict | None:
     """{"sha256", "size", "raw"} of a valid ART runtime profile, None if missing, empty, corrupt or
-    truncated. Cached in-process and in a sidecar by the file's identity (size/mtime/ctime/inode): a launch
-    then skips reading, inflating and hashing the ~160 KB compressed / ~800 KB raw profile (measured 10.5 ms
-    locally, more on the tablet); any rewrite has a new identity and is fully validated again."""
+    truncated. Cached in-process and in a sidecar by the file's identity (size/mtime/ctime/inode/device): a
+    launch then skips reading, inflating and hashing the ~160 KB compressed / ~800 KB raw profile (measured
+    10.5 ms locally, more on the tablet); any rewrite has a new identity and is fully validated again. Files
+    whose timestamps only have whole-second granularity are validated on every call (see _coarse_timestamps)."""
     try:
         with open(path, "rb") as f:
             st = os.fstat(f.fileno())
-            key = (os.fspath(path), st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
-            if key in _PROFILE_SUMMARY_CACHE:
-                cached = _PROFILE_SUMMARY_CACHE[key]
-                return None if cached is None else dict(cached)
-            cached = _load_summary_sidecar(path, key)
-            if cached is not _NO_CACHE:
-                _remember_summary(key, cached)
-                return None if cached is None else dict(cached)
+            key = _profile_summary_key(path, st)
+            cacheable = not _coarse_timestamps(st)
+            if cacheable:
+                if key in _PROFILE_SUMMARY_CACHE:
+                    cached = _PROFILE_SUMMARY_CACHE[key]
+                    return None if cached is None else dict(cached)
+                cached = _load_summary_sidecar(path, key)
+                if cached is not _NO_CACHE:
+                    _remember_summary(key, cached)
+                    return None if cached is None else dict(cached)
             data = f.read()
     except OSError:
         return None
     summary = _summarize_profile_bytes(data)
-    _remember_summary(key, summary)
-    _store_summary_sidecar(path, key, summary)
+    if cacheable:
+        _remember_summary(key, summary)
+        _store_summary_sidecar(path, key, summary)
     return None if summary is None else dict(summary)
 
 
-def _remember_summary(key: tuple[str, int, int, int, int], summary: dict | None) -> None:
+def _remember_summary(key: _PROFILE_SUMMARY_KEY, summary: dict | None) -> None:
     if key not in _PROFILE_SUMMARY_CACHE and len(_PROFILE_SUMMARY_CACHE) >= _PROFILE_SUMMARY_CACHE_MAX:
         _PROFILE_SUMMARY_CACHE.pop(next(iter(_PROFILE_SUMMARY_CACHE)))
     _PROFILE_SUMMARY_CACHE[key] = summary
@@ -596,9 +643,14 @@ def _runtime_profile_matches_baseline(path: Path, location: str) -> bool:
 
 def _replace_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+    tmp = _tmp_file(path)
     tmp.write_bytes(data)
     os.replace(tmp, path)
+    # A replaced profile's summary sidecar describes the old stat identity; drop it (the next summary writes a
+    # fresh one). For non-profile files (markers) this is a cheap no-op.
+    with contextlib.suppress(OSError):
+        _profile_summary_cache_file(path).unlink()
+    _forget_summary(path)
 
 
 def _microg_profile_identity_matches(paths: Paths, location: str) -> bool:
@@ -626,8 +678,7 @@ def _drop_stale_profile(paths: Paths, location: str) -> None:
         if _microg_profile_identity_matches(paths, location):
             return
         for path in (runtime_profile_path(paths, location), compiled_profile_path(paths, location)):
-            with contextlib.suppress(OSError):
-                path.unlink()
+            _remove_profile_file(path)
 
 
 def launch_profile(paths: Paths, location: str) -> Path | None:
@@ -696,9 +747,10 @@ def _seed_microg_profile(paths: Paths, package: str, location: str) -> Path | No
         return None
     identity_ok, marker_state = _microg_profile_identity(paths, location, package)
     if not identity_ok:
-        for stale in (profile, compiled_profile_path(paths, location), marker):
-            with contextlib.suppress(OSError):
-                stale.unlink()
+        for stale in (profile, compiled_profile_path(paths, location)):
+            _remove_profile_file(stale)
+        with contextlib.suppress(OSError):
+            marker.unlink()
     if _profile_summary(profile) is None:
         good = compiled_profile_path(paths, location)
         try:
@@ -710,16 +762,14 @@ def _seed_microg_profile(paths: Paths, package: str, location: str) -> Path | No
         else:
             data = _baseline_bytes(location)
         if data is None:
-            with contextlib.suppress(OSError):
-                profile.unlink()
+            _remove_profile_file(profile)
             return None
         try:
             _replace_bytes(profile, data)
         except OSError:
             return None
         if _profile_summary(profile) is None:      # e.g. an unreadable/unknown baseline format
-            with contextlib.suppress(OSError):
-                profile.unlink()
+            _remove_profile_file(profile)
             return None
     if marker_state != {"apk": current}:
         with contextlib.suppress(OSError):
@@ -952,9 +1002,25 @@ def _clean_tmp(cache: Path) -> None:
                     shutil.rmtree(d, ignore_errors=True)
 
 
+def _clean_tmp_files(directory: Path) -> None:
+    """Stale atomic-write temp files (``*.tmp``) left behind by a killed process."""
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return
+    for f in entries:
+        if not f.name.endswith(".tmp"):
+            continue
+        with contextlib.suppress(OSError):
+            if time.time() - f.lstat().st_mtime > STALE_TMP_S:
+                f.unlink()
+
+
 def clean_stale_tmp(paths: Paths, env: Mapping[str, str]) -> None:
-    """Called on app starts so leftover temp dirs are cleaned even when the runtime is already prepared."""
+    """Called on app starts so leftover temp dirs/files are cleaned even when the runtime is already prepared."""
     _clean_tmp(dalvik_cache(paths, env))
+    _clean_tmp_files(_state_dir(paths))
+    _clean_tmp_files(profiles_dir(paths))
 
 
 def runtime_ready(paths: Paths, env: Mapping[str, str] | None = None) -> bool:
@@ -1151,7 +1217,7 @@ def extract_natives(paths: Paths, pkg: str, apk: Path, splits: Sequence[Path] | 
                                 keep = True
                         if not keep:
                             dest.parent.mkdir(parents=True, exist_ok=True)
-                            tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
+                            tmp = _tmp_file(dest)
                             with z.open(entry) as src, open(tmp, "wb") as dst:
                                 shutil.copyfileobj(src, dst, 1 << 20)
                             os.replace(tmp, dest)

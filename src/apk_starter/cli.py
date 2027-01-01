@@ -502,9 +502,12 @@ def _terminal_columns() -> int:
     except ValueError:
         pass
     try:
-        return os.get_terminal_size(sys.__stdout__.fileno()).columns
+        columns = os.get_terminal_size(sys.__stdout__.fileno()).columns
+        if columns > 0:
+            return columns
     except (OSError, ValueError, AttributeError):
-        return 80
+        pass
+    return 80
 
 
 def _parser():
@@ -815,8 +818,7 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
         # on the low-RAM tablet no background dex2oat competes with it (running idle compiles are SIGSTOPped
         # and resume after it closes).
         with dexopt.urgent(paths, str(apk_path)):
-            natives_skip = _prepare_start(paths, env, info.package, apk_path, prepare_microg=uses_gms,
-                                          urgent_held=True)
+            _prepare_start(paths, env, info.package, apk_path, prepare_microg=uses_gms, urgent_held=True)
             try:                                    # after preparation: an APK update drops the old profile first
                 profile = dexopt.launch_profile(paths, str(apk_path))
             except (StarterError, OSError):
@@ -826,11 +828,16 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
                     microg_profiles = dexopt.seed_microg_profiles(paths)
                 except (StarterError, OSError):
                     microg_profiles = []
+            # Re-validate the natives marker now, after profile seeding: the APK, a split or an extracted
+            # library may have changed since _prepare_start, and a stale skip flag would make ATL reuse
+            # outdated native libraries. The check is only stats, never opens the APK.
+            natives_skip = (dexopt.skip_natives_extraction(paths, info.package, apk_path)
+                            if apk_path == paths.apk(info.package) else None)
             cmd = build_command(paths, apk_path, size=size, sdk=sdk_for(info, args.sdk if args.sdk is not None else mine.sdk), atl_args=atl_args,
                                 app_id=app_id, splits=parts, profile=profile,
                                 profile_args=bool(microg_profiles))
             child_env = build_env(paths, info.package, env, profile=profile, settings=settings,
-                                  skip_natives=natives_skip if apk_path == paths.apk(info.package) else None)
+                                  skip_natives=natives_skip)
             if paths.meta(info.package).is_file():  # «last started» in the window
                 with contextlib.suppress(OSError):
                     paths.started(info.package).touch()
