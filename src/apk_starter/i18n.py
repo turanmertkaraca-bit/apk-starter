@@ -26,9 +26,13 @@ def _catalog():
            os.environ.get("LC_MESSAGES", ""), os.environ.get("LANG", ""))
     if key != _CATALOG_KEY:
         try:
-            _CATALOG = gettext.translation(DOMAIN, key[0], fallback=True)
+            catalog = gettext.translation(DOMAIN, key[0], fallback=True)
         except OSError:
+            # A transient failure (e.g. the locale folder momentarily unreadable) must not be cached as "no
+            # catalog" forever: keep the old key and retry on the next translated string.
             _CATALOG = None
+            return None
+        _CATALOG = catalog
         _CATALOG_KEY = key
     return _CATALOG
 

@@ -674,6 +674,47 @@ def test_start_with_failed_native_bootstrap_leaves_skip_env_unset(box, monkeypat
     assert json.loads(box.record.read_text())["skip_natives"] is None
 
 
+@pytest.mark.parametrize("damage", ["apk", "lib"])
+def test_natives_marker_is_revalidated_after_prepare_before_build_env(box, monkeypatch, damage):
+    """A change between _prepare_start() and build_env() (here after launch_profile()) must not reuse the
+    stale skip-natives decision: the marker is re-checked right before the environment is built."""
+    apk = make_apk(box.tmp / "libs.apk", manifest=axml_manifest(), files={"lib/x86_64/libx.so": b"x"})
+    assert main(["--install", str(apk)], env=box.env) == 0
+    paths = apk_starter.paths.Paths.from_env(box.env)
+    installed = paths.apk(PKG)
+    lib = paths.data(PKG) / f"{PKG}.apk_" / "lib" / "libx.so"
+    real = dexopt.launch_profile
+    tampered = []
+
+    def launch_profile(paths_arg, location):
+        result = real(paths_arg, location)
+        if not tampered:
+            tampered.append(True)
+            if damage == "lib":
+                lib.unlink()
+            else:
+                old = installed.stat()
+                updated = make_apk(box.tmp / "updated.apk", manifest=axml_manifest(),
+                                   files={"lib/x86_64/libx.so": b"changed"})
+                installed.write_bytes(updated.read_bytes())
+                os.utime(installed, ns=(old.st_atime_ns, old.st_mtime_ns + 10**9))
+        return result
+    monkeypatch.setattr(dexopt, "launch_profile", launch_profile)
+    assert main([PKG], env=box.env) == 0
+    assert tampered and json.loads(box.record.read_text())["skip_natives"] is None
+
+
+@pytest.mark.parametrize("columns", [0, -1])
+@pytest.mark.parametrize("env_columns", ["", "0"])
+def test_terminal_columns_falls_back_to_80_for_non_positive_terminal(monkeypatch, columns, env_columns):
+    import apk_starter.cli as cli
+    monkeypatch.setenv("COLUMNS", env_columns)
+    monkeypatch.setattr(sys, "__stdout__", types.SimpleNamespace(fileno=lambda: 1))
+    monkeypatch.setattr(cli.os, "get_terminal_size", lambda _fd: os.terminal_size((columns, 24)))
+    assert cli._terminal_columns() == 80
+    assert cli._parser().format_help()
+
+
 def test_normal_start_has_no_agent(box):
     assert main(["--install", str(box.apk)], env=box.env) == 0
     assert main([PKG], env=box.env) == 0

@@ -46,8 +46,24 @@ class SplitSet:
     def __setattr__(self, name, value):
         raise AttributeError(f"cannot assign to field {name!r}")
 
+    def __delattr__(self, name):
+        raise AttributeError(f"cannot delete field {name!r}")
+
+    def __getstate__(self):
+        return {name: getattr(self, name) for name in self.__slots__}
+
+    def __setstate__(self, state):
+        for name, value in state.items():
+            object.__setattr__(self, name, value)
+
+    def _key(self):
+        return (self.package, self.base, self.splits)
+
     def __eq__(self, other):
-        return isinstance(other, SplitSet) and (self.package, self.base, self.splits) == (other.package, other.base, other.splits)
+        return isinstance(other, SplitSet) and self._key() == other._key()
+
+    def __hash__(self):
+        return hash(self._key())
 
     def __repr__(self):
         return f"SplitSet(package={self.package!r}, base={self.base!r}, splits={self.splits!r})"
